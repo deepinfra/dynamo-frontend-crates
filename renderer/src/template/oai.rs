@@ -712,20 +712,43 @@ fn take_message_content(message: &mut serde_json::Value) -> serde_json::Value {
 /// Apply the native-vLLM instruction fallback only in the render copy. Keep
 /// system/developer instructions together so a later shape rewrite cannot
 /// demote a converted instruction to `user`.
-fn normalize_developer_messages(messages: &mut serde_json::Value) -> Result<()> {
+fn normalize_developer_messages(
+    messages: &mut serde_json::Value,
+    rules: SystemNormalization,
+) -> Result<()> {
+    if matches!(rules.fallback_developer, DeveloperFallback::Preserve)
+        && matches!(
+            rules.fallback_developer_in_history,
+            DeveloperFallback::Preserve
+        )
+    {
+        return Ok(());
+    }
     let Some(list) = messages.as_array_mut() else {
         return Ok(());
     };
-    if !list.iter().any(|m| m["role"] == "developer") {
-        return Ok(());
-    }
-    for message in list.iter_mut() {
+    let preserve_leading_developer = list.first().is_some_and(|m| m["role"] == "developer")
+        && matches!(rules.fallback_developer, DeveloperFallback::Preserve);
+    let mut consolidate = false;
+    for (index, message) in list.iter_mut().enumerate() {
         if message["role"] == "developer" {
-            message["role"] = json!("system");
+            let fallback = if index == 0 {
+                rules.fallback_developer
+            } else {
+                rules.fallback_developer_in_history
+            };
+            match fallback {
+                DeveloperFallback::Preserve => {}
+                DeveloperFallback::RewriteInPlace => message["role"] = json!("system"),
+                DeveloperFallback::Consolidate => {
+                    message["role"] = json!("system");
+                    consolidate = true;
+                }
+            }
         }
     }
     // One leading instruction needs no consolidation or content reshaping.
-    if !list.iter().skip(1).any(|m| m["role"] == "system") {
+    if !consolidate || !list.iter().skip(1).any(|m| m["role"] == "system") {
         return Ok(());
     }
     let mut instructions = Vec::new();
@@ -760,10 +783,14 @@ fn normalize_developer_messages(messages: &mut serde_json::Value) -> Result<()> 
         }
     }
     if !instructions.is_empty() {
-        turns.insert(
-            0,
-            json!({"role": "system", "content": instructions.join("\n\n")}),
-        );
+        if preserve_leading_developer {
+            append_message_content(&mut turns[0], json!(instructions.join("\n\n")));
+        } else {
+            turns.insert(
+                0,
+                json!({"role": "system", "content": instructions.join("\n\n")}),
+            );
+        }
     }
     *list = turns;
     Ok(())
@@ -871,6 +898,7 @@ impl HfTokenizerConfigJsonFormatter {
         // message rewrites or field normalization.
         let (
             template_name,
+            effort_template,
             template_handles_tool_calls_args_string,
             template_handles_reasoning,
             template_requires_reasoning_string,
@@ -879,6 +907,7 @@ impl HfTokenizerConfigJsonFormatter {
         ) = if has_tools {
             (
                 "tool_use",
+                self.tool_use_effort_template,
                 self.tool_use_template_handles_tool_calls_arguments_string,
                 self.tool_use_template_handles_reasoning,
                 self.tool_use_template_requires_reasoning_string,
@@ -888,6 +917,7 @@ impl HfTokenizerConfigJsonFormatter {
         } else {
             (
                 "default",
+                self.default_effort_template,
                 self.default_template_handles_tool_calls_arguments_string,
                 self.default_template_handles_reasoning,
                 self.default_template_requires_reasoning_string,
@@ -993,9 +1023,7 @@ impl HfTokenizerConfigJsonFormatter {
             }
         }
 
-        if system_normalization.fallback_developer {
-            normalize_developer_messages(&mut messages_for_template)?;
-        }
+        normalize_developer_messages(&mut messages_for_template, system_normalization)?;
         let mut normalized_turns = if system_normalization.is_required() {
             normalize_system_messages(&mut messages_for_template, system_normalization)
         } else {
@@ -1083,6 +1111,10 @@ impl HfTokenizerConfigJsonFormatter {
             ctx
         };
 
+        let ctx = match effort_template {
+            Some(effort) => effort.context(req, ctx)?,
+            None => ctx,
+        };
         let rendered = tmpl.render(&ctx)?;
         if literals.values.is_empty() {
             return Ok(crate::RenderedPrompt::text(rendered));
@@ -2361,6 +2393,31 @@ mod tests {
         SysFormatter::new(ct, SysMixins::new(&[])).unwrap()
     }
 
+    #[test]
+    fn hugging_face_named_templates_render() {
+        // Hugging Face's form for several templates (Hermes 3, Command R).
+        let ct: SysChatTemplate = serde_json::from_value(json!({
+            "chat_template": [
+                {"name": "default", "template": "default:{{ messages[0].content }}{% if add_generation_prompt %}|gen{% endif %}"},
+                {"name": "tool_use", "template": "tool_use:{{ messages[0].content }}{% if add_generation_prompt %}|gen{% endif %}"},
+            ],
+            "bos_token": "<s>",
+            "eos_token": "</s>",
+            "unk_token": "<unk>",
+        }))
+        .unwrap();
+        let f = SysFormatter::new(ct, SysMixins::new(&[])).unwrap();
+        let messages = json!([{"role": "user", "content": "hi"}]);
+        assert_eq!(
+            render_shape(&f, messages.clone()).unwrap(),
+            "default:hi|gen"
+        );
+        assert_eq!(
+            render_shape_with_tools(&f, messages).unwrap(),
+            "tool_use:hi|gen"
+        );
+    }
+
     fn try_formatter_for(template: &str) -> Option<SysFormatter> {
         let ct: SysChatTemplate = serde_json::from_value(json!({
             "chat_template": template,
@@ -2641,6 +2698,109 @@ mod tests {
     }
 
     #[test]
+    fn developer_fallback_keeps_silently_omitted_instructions_in_place() {
+        let omit_developer = "{% for m in messages %}{% if m.role != 'developer' %}{{ m.role }}[{{ m.content }}]{% endif %}{% endfor %}";
+        let preserve_developer = "{% for m in messages %}{{ m.role }}[{{ m.content }}]{% endfor %}";
+        let formatter = formatter_for_templates(omit_developer, preserve_developer);
+        let messages = json!([
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "developer", "content": "instruction"},
+            {"role": "user", "content": "followup"}
+        ]);
+
+        assert_eq!(
+            render_shape(&formatter, messages.clone()).unwrap(),
+            "user[question]assistant[answer]system[instruction]user[followup]"
+        );
+        assert_eq!(
+            render_shape_with_tools(&formatter, messages).unwrap(),
+            "user[question]assistant[answer]developer[instruction]user[followup]"
+        );
+
+        let first_only = "{% for m in messages %}{% if m.role != 'developer' or loop.first %}{{ m.role }}[{{ m.content }}]{% endif %}{% endfor %}";
+        let history_only = "{% for m in messages %}{% if m.role != 'developer' or not loop.first %}{{ m.role }}[{{ m.content }}]{% endif %}{% endfor %}";
+        for (default, tool_use, default_first_only) in [
+            (first_only, history_only, true),
+            (history_only, first_only, false),
+        ] {
+            let formatter = formatter_for_templates(default, tool_use);
+            let renders: [fn(&SysFormatter, serde_json::Value) -> Result<String>; 2] =
+                [render_shape, render_shape_with_tools];
+            for (render, first_only) in renders
+                .into_iter()
+                .zip([default_first_only, !default_first_only])
+            {
+                let (first_role, later_role) = if first_only {
+                    ("developer", "system")
+                } else {
+                    ("system", "developer")
+                };
+                assert_eq!(
+                    render(
+                        &formatter,
+                        json!([
+                            {"role": "developer", "content": "initial"},
+                            {"role": "user", "content": "question"},
+                            {"role": "assistant", "content": "answer"},
+                            {"role": "developer", "content": "instruction"},
+                            {"role": "user", "content": "followup"}
+                        ])
+                    )
+                    .unwrap(),
+                    format!(
+                        "{first_role}[initial]user[question]assistant[answer]{later_role}[instruction]user[followup]"
+                    )
+                );
+            }
+        }
+
+        let leading_system_only = format!(
+            "{{% for m in messages %}}{{% if m.role == 'system' and not loop.first %}}{{{{ raise_exception('System must be first.') }}}}{{% endif %}}{{% endfor %}}{first_only}"
+        );
+        assert_eq!(
+            render_shape(
+                &formatter_for(&leading_system_only),
+                json!([
+                    {"role": "developer", "content": "initial"},
+                    {"role": "user", "content": "question"},
+                    {"role": "assistant", "content": "answer"},
+                    {"role": "developer", "content": "instruction"},
+                    {"role": "user", "content": "followup"}
+                ])
+            )
+            .unwrap(),
+            "developer[initial\n\ninstruction]user[question]assistant[answer]user[followup]"
+        );
+    }
+
+    #[test]
+    fn developer_fallback_consolidates_when_late_system_would_be_demoted() {
+        // Rejects a system turn directly after a user turn, but renders one after an assistant.
+        let template = concat!(
+            "{% for m in messages %}{% if m.role == 'system' and not loop.first ",
+            "and loop.previtem.role == 'user' %}{{ raise_exception('System after user.') }}",
+            "{% endif %}{% if m.role != 'developer' %}{{ m.role }}[{{ m.content }}]{% endif %}",
+            "{% endfor %}"
+        );
+        let f = formatter_for(template);
+        assert!(f.default_system_normalization.demote_nonleading_system);
+        assert_eq!(
+            render_shape(
+                &f,
+                json!([
+                    {"role": "user", "content": "question"},
+                    {"role": "assistant", "content": "answer"},
+                    {"role": "developer", "content": "instruction"},
+                    {"role": "user", "content": "followup"}
+                ])
+            )
+            .unwrap(),
+            "system[instruction]user[question]assistant[answer]user[followup]"
+        );
+    }
+
+    #[test]
     fn developer_fallback_uses_selected_template_capability() {
         let messages = json!([
             {"role": "developer", "content": "d"},
@@ -2785,7 +2945,8 @@ mod tests {
 
     fn all_restrictions() -> SystemNormalization {
         SystemNormalization {
-            fallback_developer: false,
+            fallback_developer: DeveloperFallback::Preserve,
+            fallback_developer_in_history: DeveloperFallback::Preserve,
             demote_nonleading_system: true,
             coalesce_consecutive_users: true,
         }
@@ -2985,7 +3146,8 @@ mod tests {
         normalize_system_messages(
             &mut demote_only,
             SystemNormalization {
-                fallback_developer: false,
+                fallback_developer: DeveloperFallback::Preserve,
+                fallback_developer_in_history: DeveloperFallback::Preserve,
                 demote_nonleading_system: true,
                 coalesce_consecutive_users: false,
             },
@@ -3003,7 +3165,8 @@ mod tests {
         normalize_system_messages(
             &mut coalesce_only,
             SystemNormalization {
-                fallback_developer: false,
+                fallback_developer: DeveloperFallback::Preserve,
+                fallback_developer_in_history: DeveloperFallback::Preserve,
                 demote_nonleading_system: false,
                 coalesce_consecutive_users: true,
             },
