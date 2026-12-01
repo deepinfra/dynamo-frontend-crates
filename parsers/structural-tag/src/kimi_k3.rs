@@ -399,6 +399,7 @@ fn sanitize_schema(schema: &mut Value, strip_bounds: bool) {
     let Some(object) = schema.as_object_mut() else {
         return;
     };
+    rewrite_tuple_items(object);
     if strip_bounds {
         object.remove("maxLength");
         if object
@@ -434,6 +435,23 @@ fn sanitize_schema(schema: &mut Value, strip_bounds: bool) {
             Some(value) => sanitize_schema(value, strip_bounds),
             None => {}
         }
+    }
+}
+
+/// Turn a draft-04/07 tuple (`items` as an array) into the 2020-12 form XGrammar takes.
+/// XGrammar 0.2.8 rejects an `items` array ("items must be a boolean or an object"), so
+/// every request naming such a tool failed with 400; vLLM-served K3.1 accepts it.
+/// `prefixItems` is the same tuple, and `additionalItems` moves to the trailing `items`;
+/// without it extra elements stay allowed, as in the older drafts.
+fn rewrite_tuple_items(object: &mut Map<String, Value>) {
+    if !object.get("items").is_some_and(Value::is_array) || object.contains_key("prefixItems") {
+        return;
+    }
+    if let Some(tuple) = object.remove("items") {
+        object.insert("prefixItems".to_owned(), tuple);
+    }
+    if let Some(additional) = object.remove("additionalItems") {
+        object.insert("items".to_owned(), additional);
     }
 }
 
@@ -1474,6 +1492,38 @@ mod tests {
         let mut schema = json!({"maxLength": 1024, "minLength": 100, "pattern": r"(a)\1"});
         sanitize_schema(&mut schema, false);
         assert_eq!(schema, json!({"maxLength": 1024, "minLength": 100}));
+    }
+
+    #[test]
+    fn sanitize_rewrites_tuple_items_to_prefix_items() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "xy": {"type": "array", "items": [{"type": "number"}, {"type": "number"}]},
+                "pair": {"items": [{"type": "string"}], "additionalItems": false},
+                "list": {"items": {"type": "string"}},
+                "both": {"prefixItems": [{"type": "string"}], "items": [{"type": "number"}]}
+            }
+        });
+        sanitize_schema(&mut schema, true);
+        assert_eq!(
+            schema["properties"]["xy"],
+            json!({"type": "array", "prefixItems": [{"type": "number"}, {"type": "number"}]})
+        );
+        assert_eq!(
+            schema["properties"]["pair"],
+            json!({"prefixItems": [{"type": "string"}], "items": false})
+        );
+        // An `items` schema is already the modern form.
+        assert_eq!(
+            schema["properties"]["list"],
+            json!({"items": {"type": "string"}})
+        );
+        // An explicit `prefixItems` wins: nothing is guessed.
+        assert_eq!(
+            schema["properties"]["both"],
+            json!({"prefixItems": [{"type": "string"}], "items": [{"type": "number"}]})
+        );
     }
 
     #[test]
