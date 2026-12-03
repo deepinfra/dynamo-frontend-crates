@@ -46,7 +46,8 @@ fn get_reasoning_parser_map() -> &'static HashMap<&'static str, ReasoningParserT
         map.insert("deepseek_v3_1", ReasoningParserType::DeepseekR1);
         // V3.2 in thinking mode often follows a tool result with a short thought
         // and then the DSML tool block, without ever emitting `</think>`; its
-        // variant also ends reasoning at the DSML tool markers.
+        // variant also ends reasoning at the DSML tool markers when no
+        // `</think>` follows them.
         map.insert("deepseek_v3_2", ReasoningParserType::DeepSeekV32);
         map.insert("basic", ReasoningParserType::Basic);
         map.insert("gpt_oss", ReasoningParserType::GptOss);
@@ -276,7 +277,9 @@ pub enum ReasoningParserType {
     /// after a tool result, V3.2 regularly writes a short thought and then the
     /// tool block with no `</think>`; without the exit the whole call stays in
     /// `reasoning_content` and the response carries neither content nor
-    /// tool_calls.
+    /// tool_calls. The exit applies only when no `</think>` follows: V3.2 also
+    /// drafts or quotes calls in a thought it then closes, and those stay
+    /// reasoning, or the draft and the real call come back as two calls.
     DeepSeekV32,
 }
 
@@ -363,7 +366,8 @@ impl ReasoningParserType {
                 parser: Box::new(
                     BasicReasoningParser::new("<think>".into(), "</think>".into(), true, true)
                         .with_tool_start_token(DEEPSEEK_V32_TOOL_BLOCK_BEGIN)
-                        .with_tool_start_token(DEEPSEEK_TOOL_INVOKE_BEGIN),
+                        .with_tool_start_token(DEEPSEEK_TOOL_INVOKE_BEGIN)
+                        .with_deferred_tool_exit(),
                 ),
             },
             ReasoningParserType::NemotronDeci => ReasoningParserWrapper {
@@ -934,15 +938,10 @@ mod tests {
         assert_eq!(result.normal_text, tool_call);
     }
 
-    #[test]
-    fn test_deepseek_v32_streaming_exits_reasoning_on_split_function_calls_block() {
+    /// Feeds `chunks` to a fresh DS3.2 parser and finishes the stream. Returns
+    /// (reasoning, normal text before finish, normal text from finish).
+    fn deepseek_v32_stream(chunks: &[&str]) -> (String, String, String) {
         let mut parser = ReasoningParserType::get_reasoning_parser_from_name("deepseek_v3_2");
-        let chunks = [
-            "Now I need to check ",
-            "src/main.py.\n\n<",
-            "｜DSML｜function_",
-            "calls>\n<｜DSML｜invoke name=\"read_file\">",
-        ];
         let mut reasoning = String::new();
         let mut normal = String::new();
         for chunk in chunks {
@@ -950,12 +949,88 @@ mod tests {
             reasoning.push_str(&result.reasoning_text);
             normal.push_str(&result.normal_text);
         }
+        let tail = parser.finish_reasoning_stream();
+        reasoning.push_str(&tail.reasoning_text);
+        (reasoning, normal, tail.normal_text)
+    }
+
+    #[test]
+    fn test_deepseek_v32_streaming_exits_reasoning_on_split_function_calls_block() {
+        let (reasoning, before_finish, at_finish) = deepseek_v32_stream(&[
+            "Now I need to check ",
+            "src/main.py.\n\n<",
+            "｜DSML｜function_",
+            "calls>\n<｜DSML｜invoke name=\"read_file\">",
+        ]);
 
         assert_eq!(reasoning.trim(), "Now I need to check src/main.py.");
+        // Without a `</think>`, the block is a call only once the stream ends.
+        assert_eq!(before_finish, "");
         assert_eq!(
-            normal,
+            at_finish,
             "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"read_file\">"
         );
+    }
+
+    /// DeepSeek-V3.2 asked to repeat its previous call (OpenRouter's
+    /// toolcall_schema_fuzz): it quotes the call in its thought, closes the
+    /// thought, then makes the call.
+    const V32_QUOTED_CALL_IN_THINKING: &str = "My last call was:\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"post_status\">\n<｜DSML｜parameter name=\"text\" string=\"true\">Hi</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>\n\nI'll repeat it exactly.</think>\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"post_status\">\n<｜DSML｜parameter name=\"text\" string=\"true\">Hi</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>";
+
+    #[test]
+    fn test_deepseek_v32_detect_and_parse_keeps_call_quoted_in_closed_thought() {
+        let mut parser = ReasoningParserType::get_reasoning_parser_from_name("deepseek_v3_2");
+        let result = parser.detect_and_parse_reasoning(V32_QUOTED_CALL_IN_THINKING, &[]);
+
+        let (thought, call) = V32_QUOTED_CALL_IN_THINKING.split_once("</think>").unwrap();
+        assert_eq!(result.reasoning_text, thought.trim());
+        assert_eq!(result.normal_text, call.trim());
+        assert_eq!(
+            result
+                .normal_text
+                .matches(DEEPSEEK_V32_TOOL_BLOCK_BEGIN)
+                .count(),
+            1,
+            "only the call after </think> may reach the tool parser"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::token_sized(1)]
+    #[case::small(7)]
+    #[case::whole(usize::MAX)]
+    fn test_deepseek_v32_streaming_keeps_call_quoted_in_closed_thought(#[case] size: usize) {
+        let chars: Vec<char> = V32_QUOTED_CALL_IN_THINKING.chars().collect();
+        let chunks: Vec<String> = chars
+            .chunks(size.min(chars.len()))
+            .map(|chunk| chunk.iter().collect())
+            .collect();
+        let chunks: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        let (reasoning, before_finish, at_finish) = deepseek_v32_stream(&chunks);
+
+        let (thought, call) = V32_QUOTED_CALL_IN_THINKING.split_once("</think>").unwrap();
+        assert_eq!(reasoning, thought);
+        assert_eq!(format!("{before_finish}{at_finish}").trim(), call.trim());
+    }
+
+    #[test]
+    fn test_deepseek_v32_streaming_releases_quoted_call_as_reasoning_at_think_end() {
+        let mut parser = ReasoningParserType::get_reasoning_parser_from_name("deepseek_v3_2");
+        let held = parser.parse_reasoning_streaming_incremental(
+            "Last call:\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"f\">\n</｜DSML｜invoke>\n</｜DSML｜function_calls>\n",
+            &[],
+        );
+        assert_eq!(held.reasoning_text, "Last call:\n");
+        assert_eq!(held.normal_text, "");
+
+        let closed = parser.parse_reasoning_streaming_incremental("Same again.</think>Done.", &[]);
+        assert_eq!(
+            closed.reasoning_text,
+            "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"f\">\n</｜DSML｜invoke>\n</｜DSML｜function_calls>\nSame again."
+        );
+        assert_eq!(closed.normal_text, "Done.");
+        let tail = parser.finish_reasoning_stream();
+        assert!(tail.normal_text.is_empty() && tail.reasoning_text.is_empty());
     }
 
     #[test]
