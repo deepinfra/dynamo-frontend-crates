@@ -1,0 +1,43 @@
+# DeepInfra: keep the fork's `main` equal to ai-dynamo/frontend-crates `main`, as the
+# "Sync fork" button does. `di-main` still takes upstream through reviewed merge PRs.
+name: Sync main from upstream
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: ${{ github.repository == 'deepinfra/dynamo-frontend-crates' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Sync main
+        env:
+          BUILTIN_TOKEN: ${{ github.token }}
+          SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+        run: |
+          sync() {
+            GH_TOKEN="$1" gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main \
+              --jq '"\(.merge_type): \(.message)"'
+          }
+          # A push with the built-in token starts no other workflow, so a sync doesn't run
+          # upstream's CI on our copy. GitHub refuses that token when the new upstream
+          # commits change .github/workflows; UPSTREAM_SYNC_TOKEN (a token with Contents
+          # and Workflows write on this repository) can push those.
+          if sync "$BUILTIN_TOKEN"; then
+            exit 0
+          fi
+          if [[ -z "$SYNC_TOKEN" ]]; then
+            echo "::error::Upstream changed workflow files, which the built-in token may not push. Add the UPSTREAM_SYNC_TOKEN secret, or press Sync fork once."
+            exit 1
+          fi
+          sync "$SYNC_TOKEN"
