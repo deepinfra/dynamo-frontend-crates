@@ -221,7 +221,8 @@ jobs:
     needs: prepare
     if: ${{ needs.prepare.outputs.conformance != 'false' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # DeepInfra: its fixture checks take 16-20 minutes on the fork, at the edge of upstream's 20.
+    timeout-minutes: 30
     env:
       CONFORMANCE_SELECTION_DIR: /tmp/conformance-selection
     steps:
