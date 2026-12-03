@@ -8,6 +8,12 @@ on:
     branches:
       - main
       - "pull-request/[0-9]+"
+      # DeepInfra: the fork's integration branch.
+      - di-main
+  # DeepInfra: the fork has no copy-pr-bot mirror, so PRs into di-main run CI directly.
+  pull_request:
+    branches:
+      - di-main
   workflow_dispatch:
 
 permissions:
@@ -74,9 +80,10 @@ jobs:
         run: cargo test --locked -p dynamo-parsers-v2 --test structural_tag_xgrammar -- --ignored --nocapture
 
   rust:
-    runs-on:
-      group: Fastchecker
-    timeout-minutes: 40
+    # DeepInfra: upstream uses NVIDIA's self-hosted `Fastchecker` runner group, which
+    # the fork doesn't have; a GitHub-hosted runner is slower, hence the longer timeout.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     env:
       CARGO_DENY_VERSION: "0.19.4"
       CARGO_MACHETE_VERSION: "0.9.2"
@@ -214,7 +221,8 @@ jobs:
     needs: prepare
     if: ${{ needs.prepare.outputs.conformance != 'false' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # DeepInfra: its fixture checks take 16-20 minutes on the fork, at the edge of upstream's 20.
+    timeout-minutes: 30
     env:
       CONFORMANCE_SELECTION_DIR: /tmp/conformance-selection
     steps:
