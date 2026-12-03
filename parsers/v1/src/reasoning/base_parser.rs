@@ -113,6 +113,14 @@ pub struct BasicReasoningParser {
     // close or EOF. Retain the candidate, but scan each byte only once.
     pending_tool_scan: Option<(usize, bool)>,
     prose_line_indent: usize,
+    /// A tool marker inside reasoning ends it only when no reasoning close
+    /// follows: a later close means the marker was part of the thought (a
+    /// quoted or drafted call), so it stays reasoning. See
+    /// [`Self::with_deferred_tool_exit`].
+    defer_tool_exit: bool,
+    /// Streaming: the buffer holds a tool marker seen inside reasoning, waiting
+    /// for a reasoning close (it was reasoning) or EOF (it was a call).
+    pending_tool_exit: bool,
 }
 
 impl BasicReasoningParser {
@@ -137,7 +145,22 @@ impl BasicReasoningParser {
             in_tool_parameter: false,
             pending_tool_scan: None,
             prose_line_indent: 0,
+            defer_tool_exit: false,
+            pending_tool_exit: false,
         }
+    }
+
+    /// Makes the tool-marker exit wait for the rest of the reasoning: a tool
+    /// marker inside reasoning ends it only if no reasoning close follows.
+    /// Models that sometimes call a tool without closing their thought also
+    /// draft or quote calls inside a thought they do close; an eager exit
+    /// returns the draft as a call and the real call after the close as a
+    /// second one. Streaming holds the text from the marker until the close
+    /// (it stays reasoning) or [`ReasoningParser::finish_reasoning_stream`]
+    /// (it becomes normal text), so the caller must finish the stream.
+    pub fn with_deferred_tool_exit(mut self) -> Self {
+        self.defer_tool_exit = true;
+        self
     }
 
     /// Enables force-exit from reasoning when `token` appears inside an open reasoning
@@ -440,8 +463,10 @@ impl ReasoningParser for BasicReasoningParser {
                 let tool_offset = earliest_marker_offset(&text[cursor..], &self.tool_start_tokens);
 
                 match (end_offset, tool_offset) {
-                    (Some(e), Some(t)) if t < e => {
-                        // tool_start arrives before </think> — force-exit.
+                    (Some(e), Some(t)) if t < e && !self.defer_tool_exit => {
+                        // tool_start arrives before </think> — force-exit. With
+                        // deferred exit the later </think> wins: the marker was
+                        // part of the thought.
                         reasoning_parts.push(&text[cursor..cursor + t]);
                         normal_parts.push(&text[cursor + t..]);
                         cursor = text.len();
@@ -603,10 +628,22 @@ impl ReasoningParser for BasicReasoningParser {
                 // `<|close|>think<|sep|>` overlap). In that ambiguous case, retain the
                 // candidate until the next chunk completes or disproves the close marker.
                 let force_exit_idx = match (end_idx, tool_idx) {
-                    (Some(e), Some(t)) if t < e => Some(t),
+                    (Some(e), Some(t)) if t < e && !self.defer_tool_exit => Some(t),
                     (None, Some(t)) if !tool_is_partial_end => Some(t),
                     _ => None,
                 };
+
+                if let Some(tool_at) = force_exit_idx
+                    && self.defer_tool_exit
+                {
+                    // Undecided until </think> (the marker was part of the
+                    // thought) or EOF (it was a call): emit the reasoning
+                    // before it and hold the rest.
+                    accumulated_reasoning.push_str(&current_text[..tool_at]);
+                    self._buffer = current_text[tool_at..].to_string();
+                    self.pending_tool_exit = true;
+                    break;
+                }
 
                 if let Some(tool_at) = force_exit_idx {
                     accumulated_reasoning.push_str(&current_text[..tool_at]);
@@ -626,6 +663,7 @@ impl ReasoningParser for BasicReasoningParser {
                     self._in_reasoning = false;
                     self.stripped_think_start = false; // Allow detecting next <think> block
                     self.recover_tool_start_without_opener = false;
+                    self.pending_tool_exit = false;
                     continue; // Process remainder — may contain further blocks
                 } else {
                     // No complete end token — check for partial at end of buffer
@@ -792,7 +830,15 @@ impl ReasoningParser for BasicReasoningParser {
         }
 
         let buffered = std::mem::take(&mut self._buffer);
-        if self._in_reasoning {
+        if std::mem::take(&mut self.pending_tool_exit) {
+            // The stream ended inside the thought with a tool marker held: the
+            // model called the tool without closing its reasoning.
+            self._in_reasoning = false;
+            ParserResult {
+                normal_text: buffered,
+                reasoning_text: String::new(),
+            }
+        } else if self._in_reasoning {
             ParserResult {
                 normal_text: String::new(),
                 reasoning_text: buffered,
