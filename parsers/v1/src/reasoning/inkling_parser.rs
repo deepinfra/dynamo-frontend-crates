@@ -64,6 +64,11 @@ enum State {
 pub struct InklingReasoningParser {
     buffer: String,
     state: State,
+    /// DI `DYN_DI_INKLING2_TEXT_HEADED_CALLS`: the request's tool names (empty = off).
+    th_names: Vec<String>,
+    /// True right after a `<|content_text|>` opened a block, until its head is
+    /// classified as a text-headed call or as ordinary content.
+    th_block_start: bool,
 }
 
 impl InklingReasoningParser {
@@ -71,8 +76,51 @@ impl InklingReasoningParser {
         Self {
             buffer: String::new(),
             state: State::Primed,
+            th_names: Vec::new(),
+            th_block_start: false,
         }
     }
+
+    /// Set the tool names for the text-headed rewrite regardless of the env gate
+    /// (tests; `set_request_tool_names` applies the gate).
+    pub fn set_text_headed_tool_names(&mut self, names: &[String]) {
+        self.th_names = names.iter().filter(|n| !n.is_empty()).cloned().collect();
+    }
+}
+
+/// DI `DYN_DI_INKLING2_TEXT_HEADED_CALLS=1` (default off): after thinking, Inkling-2
+/// sometimes writes a call as `<|message_model|><|content_text|>NAME<|content_invoke_tool_json|>{...}`.
+/// The worker grammar (vLLM `VLLM_DI_INKLING2_TEXT_HEADED_CALLS`) allows that form for
+/// declared tools; this parser rewrites it to the header form
+/// `<|message_model|>NAME<|content_invoke_tool_json|>{...}` so the tool parser sees a
+/// regular call and the name does not leak as content (vllm-private 5137d8fa5, 088bd236c).
+pub fn text_headed_calls_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DYN_DI_INKLING2_TEXT_HEADED_CALLS").is_ok_and(|v| v == "1")
+    })
+}
+
+enum TextHead {
+    /// `NAME<|content_invoke_tool_json|>` for a declared tool.
+    Hit,
+    /// Still a prefix of some `NAME<|content_invoke_tool_json|>`.
+    Hold,
+    /// Ordinary content.
+    Pass,
+}
+
+fn classify_text_head(rest: &str, names: &[String]) -> TextHead {
+    let rest = rest.as_bytes();
+    let mut hold = false;
+    for name in names {
+        let head = [name.as_bytes(), CONTENT_INVOKE.as_bytes()].concat();
+        if rest.starts_with(&head) {
+            return TextHead::Hit;
+        }
+        hold |= head.starts_with(rest);
+    }
+    if hold { TextHead::Hold } else { TextHead::Pass }
 }
 
 impl Default for InklingReasoningParser {
@@ -206,6 +254,7 @@ impl InklingReasoningParser {
                         } else if rem.starts_with(CONTENT_TEXT) {
                             self.buffer = self.buffer[rem_start + CONTENT_TEXT.len()..].into();
                             self.state = State::InContent;
+                            self.th_block_start = !self.th_names.is_empty();
                         } else if rem.starts_with(CONTENT_IMAGE) {
                             self.buffer = self.buffer[rem_start + CONTENT_IMAGE.len()..].into();
                             self.state = State::InDiscard;
@@ -228,6 +277,18 @@ impl InklingReasoningParser {
                         normal.push_str(&strip_framing(&self.buffer[..split]));
                         self.buffer = self.buffer[split..].into();
                         break;
+                    }
+                }
+                State::InContent if self.th_block_start => {
+                    match classify_text_head(&self.buffer, &self.th_names) {
+                        TextHead::Hit => {
+                            // Text-headed call: re-frame as a header-form tool block.
+                            self.buffer.insert_str(0, MESSAGE_MODEL);
+                            self.th_block_start = false;
+                            self.state = State::InToolBlock;
+                        }
+                        TextHead::Hold => break,
+                        TextHead::Pass => self.th_block_start = false,
                     }
                 }
                 State::InReasoning | State::InContent => {
@@ -285,10 +346,17 @@ impl InklingReasoningParser {
 }
 
 impl ReasoningParser for InklingReasoningParser {
+    fn set_request_tool_names(&mut self, names: &[String]) {
+        if text_headed_calls_enabled() {
+            self.set_text_headed_tool_names(names);
+        }
+    }
+
     fn detect_and_parse_reasoning(&mut self, text: &str, _token_ids: &[u32]) -> ParserResult {
         // Batch: parse from a clean slate and reset, so a later stream is unaffected.
         self.buffer.clear();
         self.state = State::Primed;
+        self.th_block_start = false;
 
         let mut reasoning = String::new();
         let mut normal = String::new();
@@ -327,6 +395,7 @@ impl ReasoningParser for InklingReasoningParser {
             // A wrapper is normally request-scoped, but leave it safe to reuse:
             // the next turn again begins after the consumed generation primer.
             self.state = State::Primed;
+            self.th_block_start = false;
             return ParserResult::default();
         }
         let buffered = std::mem::take(&mut self.buffer);
@@ -354,6 +423,15 @@ impl ReasoningParser for InklingReasoningParser {
                 reasoning_text: flush_ambiguous_marker_prefix(&buffered),
                 normal_text: String::new(),
             },
+            // A held text-head that never resolved is the model's own text:
+            // release it verbatim (the vLLM fix does the same).
+            State::InContent if self.th_block_start => {
+                self.th_block_start = false;
+                ParserResult {
+                    normal_text: buffered,
+                    reasoning_text: String::new(),
+                }
+            }
             State::InContent => ParserResult {
                 normal_text: flush_ambiguous_marker_prefix(&buffered),
                 reasoning_text: String::new(),
@@ -843,4 +921,137 @@ mod tests {
         assert_eq!(result.reasoning_text, "");
         assert_eq!(result.normal_text, "");
     }
+
+    // ---- DI DYN_DI_INKLING2_TEXT_HEADED_CALLS (text-headed calls) ----
+    const TEXT_HEADED: &str = r#"<|message_model|><|content_thinking|>I will call it.<|end_message|><|message_model|><|content_text|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"n":-9999,"c":"Paris"}}<|end_message|><|content_model_end_sampling|>"#;
+    const HEADER_FORM: &str = r#"<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"n":-9999,"c":"Paris"}}<|end_message|>"#;
+
+    fn th_parser(names: &[&str]) -> InklingReasoningParser {
+        let mut p = InklingReasoningParser::new();
+        p.set_text_headed_tool_names(&names.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        p
+    }
+
+    fn th_tool_parse(normal: &str) -> (Vec<(String, String)>, String) {
+        use crate::tool_calling::config::InklingParserConfig;
+        use crate::tool_calling::inkling::try_tool_call_parse_inkling;
+        let (calls, rest) =
+            try_tool_call_parse_inkling(normal, &InklingParserConfig::default(), None).unwrap();
+        (
+            calls.into_iter().map(|c| (c.function.name, c.function.arguments)).collect(),
+            rest.unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn text_headed_off_without_names_is_unchanged() {
+        // Fail-before shape: without tool names the call stays a content block.
+        let r = InklingReasoningParser::new().detect_and_parse_reasoning(TEXT_HEADED, &[]);
+        assert_eq!(r.reasoning_text, "I will call it.");
+        assert!(r.normal_text.starts_with("get_weather<|content_invoke_tool_json|>"));
+        let (calls, _) = th_tool_parse(&r.normal_text);
+        assert!(calls.is_empty(), "strict tool parse finds no call: {calls:?}");
+    }
+
+    #[test]
+    fn text_headed_batch_becomes_header_form_call() {
+        let r = th_parser(&["other_tool", "get_weather"]).detect_and_parse_reasoning(TEXT_HEADED, &[]);
+        assert_eq!(r.reasoning_text, "I will call it.");
+        assert_eq!(r.normal_text, HEADER_FORM);
+        let (calls, rest) = th_tool_parse(&r.normal_text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "get_weather");
+        let args: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(args, serde_json::json!({"n": -9999, "c": "Paris"}));
+        assert_eq!(rest.trim(), "", "tool name must not leak as content");
+    }
+
+    #[test]
+    fn text_headed_streaming_char_by_char_matches_batch() {
+        let mut p = th_parser(&["get_weather"]);
+        let (mut reasoning, mut normal) = (String::new(), String::new());
+        for ch in TEXT_HEADED.chars() {
+            let r = p.parse_reasoning_streaming_incremental(&ch.to_string(), &[]);
+            reasoning.push_str(&r.reasoning_text);
+            normal.push_str(&r.normal_text);
+        }
+        let f = p.finish_reasoning_stream();
+        reasoning.push_str(&f.reasoning_text);
+        normal.push_str(&f.normal_text);
+        assert_eq!(reasoning, "I will call it.");
+        assert_eq!(normal, HEADER_FORM);
+        assert!(!normal.contains("<|content_text|>"));
+    }
+
+    #[test]
+    fn text_headed_ordinary_content_passes() {
+        let text = "<|message_model|><|content_text|>get_weather is the tool I would use.<|end_message|>";
+        let r = th_parser(&["get_weather"]).detect_and_parse_reasoning(text, &[]);
+        assert_eq!(r.normal_text, "get_weather is the tool I would use.");
+        let r = th_parser(&["get_weather"])
+            .detect_and_parse_reasoning("<|content_text|>Paris is sunny.<|end_message|>", &[]);
+        assert_eq!(r.normal_text, "Paris is sunny.");
+    }
+
+    #[test]
+    fn text_headed_unresolved_hold_released_at_eof() {
+        // Truncated right after the name: the held text is the model's own content.
+        let mut p = th_parser(&["get_weather"]);
+        let r1 = p.parse_reasoning_streaming_incremental("<|message_model|><|content_text|>get_wea", &[]);
+        assert_eq!(r1.normal_text, "");
+        let f = p.finish_reasoning_stream();
+        assert_eq!(f.normal_text, "get_wea");
+    }
+
+    #[test]
+    fn text_headed_non_ascii_name() {
+        let text = "<|message_model|><|content_text|>météo<|content_invoke_tool_json|>{\"name\":\"météo\",\"args\":{}}<|end_message|>";
+        let mut p = th_parser(&["météo"]);
+        let mut normal = String::new();
+        for ch in text.chars() {
+            normal.push_str(&p.parse_reasoning_streaming_incremental(&ch.to_string(), &[]).normal_text);
+        }
+        normal.push_str(&p.finish_reasoning_stream().normal_text);
+        assert!(normal.starts_with("<|message_model|>météo<|content_invoke_tool_json|>"), "{normal}");
+    }
+
+
+    fn th_run_both(names: &[&str], text: &str) -> Vec<String> {
+        // batch and char-by-char streaming must agree; returns the normal text of each
+        let b = th_parser(names).detect_and_parse_reasoning(text, &[]).normal_text;
+        let mut p = th_parser(names);
+        let mut s = String::new();
+        for ch in text.chars() {
+            s.push_str(&p.parse_reasoning_streaming_incremental(&ch.to_string(), &[]).normal_text);
+        }
+        s.push_str(&p.finish_reasoning_stream().normal_text);
+        vec![b, s.trim().to_string()]
+    }
+
+    #[test]
+    fn text_headed_two_parallel_calls() {
+        let text = r#"<|message_model|><|content_thinking|>Two calls.<|end_message|><|message_model|><|content_text|>log_reading<|content_invoke_tool_json|>{"name":"log_reading","args":{"v":1}}<|end_message|><|message_model|><|content_text|>log_reading<|content_invoke_tool_json|>{"name":"log_reading","args":{"v":2}}<|end_message|><|content_model_end_sampling|>"#;
+        for normal in th_run_both(&["log_reading"], text) {
+            // Batch: InToolBlock passes every complete block after the first call
+            // verbatim (upstream behaviour), so the second head reaches the tool
+            // parser as-is; the property that matters is two calls, no leaked text.
+            let (calls, rest) = th_tool_parse(&normal);
+            assert_eq!(calls.len(), 2, "{normal}");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&calls[0].1).unwrap(), serde_json::json!({"v": 1}));
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&calls[1].1).unwrap(), serde_json::json!({"v": 2}));
+            assert_eq!(rest.trim(), "");
+        }
+    }
+
+    #[test]
+    fn text_headed_mixed_with_header_form_call() {
+        let text = r#"<|message_model|>log_reading<|content_invoke_tool_json|>{"name":"log_reading","args":{"v":1}}<|end_message|><|message_model|><|content_text|>log_reading<|content_invoke_tool_json|>{"name":"log_reading","args":{"v":2}}<|end_message|><|content_model_end_sampling|>"#;
+        for normal in th_run_both(&["log_reading"], text) {
+            let (calls, rest) = th_tool_parse(&normal);
+            assert_eq!(calls.len(), 2, "{normal}");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&calls[1].1).unwrap(), serde_json::json!({"v": 2}));
+            assert_eq!(rest.trim(), "");
+        }
+    }
+
 }

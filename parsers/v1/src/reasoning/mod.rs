@@ -17,7 +17,7 @@ pub use gemma4_parser::Gemma4ReasoningParser;
 pub(crate) use gpt_oss_parser::recover_stranded_header_text;
 pub use gpt_oss_parser::{GptOssReasoningParser, harmony_terminator_token_ids};
 pub use granite_parser::GraniteReasoningParser;
-pub use inkling_parser::InklingReasoningParser;
+pub use inkling_parser::{InklingReasoningParser, text_headed_calls_enabled as inkling_text_headed_calls_enabled};
 pub use minimax_append_think_parser::MiniMaxAppendThinkParser;
 
 /// Kimi-K2/K2.5 tool-call section marker. Shared between the `kimi_k25` reasoning-parser
@@ -229,6 +229,12 @@ pub trait ReasoningParser: Send + std::fmt::Debug {
     fn set_in_reasoning(&mut self, _in_reasoning: bool) {
         // Default no-op for parsers that don't support per-request overrides.
     }
+
+    /// DI: the request's declared tool names, for parsers that must recognise a
+    /// call the model heads with a text block (Inkling-2, env-gated by
+    /// `DYN_DI_INKLING2_TEXT_HEADED_CALLS`). Called once per choice, before the
+    /// first chunk. Default no-op.
+    fn set_request_tool_names(&mut self, _names: &[String]) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,6 +329,10 @@ impl ReasoningParser for ReasoningParserWrapper {
 
     fn finish_reasoning_stream(&mut self) -> ParserResult {
         self.parser.finish_reasoning_stream()
+    }
+
+    fn set_request_tool_names(&mut self, names: &[String]) {
+        self.parser.set_request_tool_names(names)
     }
 
     fn set_in_reasoning(&mut self, in_reasoning: bool) {
