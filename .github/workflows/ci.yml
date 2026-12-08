@@ -77,7 +77,9 @@ jobs:
         env:
           CONFORMANCE_GRAMMAR_PYTHON: /tmp/structural-tag-compat/bin/python
           CONFORMANCE_GRAMMAR_VERSION: "0.2.7"
-        run: cargo test --locked -p dynamo-parsers-v2 --test structural_tag_xgrammar -- --ignored --nocapture
+        run: |
+          cargo test --locked -p dynamo-parsers-v2 --test structural_tag_xgrammar -- --ignored --nocapture
+          cargo test --locked -p dynamo-parsers --lib -- --ignored _xgrammar --nocapture
 
   rust:
     # DeepInfra: upstream uses NVIDIA's self-hosted `Fastchecker` runner group, which
@@ -223,6 +225,9 @@ jobs:
     runs-on: ubuntu-24.04
     # DeepInfra: its fixture checks take 16-20 minutes on the fork, at the edge of upstream's 20.
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
     env:
       CONFORMANCE_SELECTION_DIR: /tmp/conformance-selection
     steps:
@@ -237,8 +242,12 @@ jobs:
 
       - name: Build isolated-fixture publisher
         run: cargo build --locked --release -p conformance-publisher
+      - name: Install fixture dependencies
+        run: python3 conformance/utils/src/ci_plan.py --setup
       - name: Fixture-only checks (start alongside publication)
-        run: python3 conformance/utils/src/ci_plan.py --setup --run fixtures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 conformance/utils/src/ci_plan.py --run fixtures
       - name: Retain complete collection baseline
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
