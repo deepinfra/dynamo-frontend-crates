@@ -189,10 +189,9 @@ pub fn try_tool_call_parse_kimi_k3(
     Ok((calls, Some(normal_text)))
 }
 
-// The K3 structural tag leaves string `maxLength` out of the grammar (a counted
-// repeat stalls XGrammar's mask fill), so a string can run past its bound. Cut
-// it to the bound here: the value a grammar enforcing `maxLength` would produce.
-// Calls within their bounds keep the parser's own serialization.
+// The K3 structural tag leaves string `maxLength` out of the grammar, so a string
+// can run past its bound; cut it here. Calls within their bounds keep the parser's
+// own serialization.
 fn enforce_string_length_bounds(calls: &mut [ToolCallResponse], tools: &[ToolDefinition]) {
     for call in calls {
         let Some(schema) = tools
@@ -205,72 +204,11 @@ fn enforce_string_length_bounds(calls: &mut [ToolCallResponse], tools: &[ToolDef
         let Ok(mut arguments) = serde_json::from_str::<Value>(&call.function.arguments) else {
             continue;
         };
-        if truncate_over_long_strings(&mut arguments, schema, schema, 0)
+        if dynamo_structural_tag::kimi_k3::cut_strings_to_max_length(&mut arguments, schema)
             && let Ok(serialized) = serde_json::to_string(&arguments)
         {
             call.function.arguments = serialized;
         }
-    }
-}
-
-fn truncate_over_long_strings(
-    value: &mut Value,
-    schema: &Value,
-    root: &Value,
-    depth: usize,
-) -> bool {
-    if depth > 32 {
-        return false;
-    }
-    let Some(object) = schema.as_object() else {
-        return false;
-    };
-    if let Some(target) = object
-        .get("$ref")
-        .and_then(Value::as_str)
-        .and_then(|reference| reference.strip_prefix('#'))
-        .and_then(|pointer| root.pointer(pointer))
-    {
-        return truncate_over_long_strings(value, target, root, depth + 1);
-    }
-    match value {
-        Value::String(text) => {
-            let Some(max) = object.get("maxLength").and_then(Value::as_u64) else {
-                return false;
-            };
-            let max = usize::try_from(max).unwrap_or(usize::MAX);
-            // JSON Schema counts code points, as `chars()` does.
-            match text.char_indices().nth(max) {
-                Some((cut, _)) => {
-                    text.truncate(cut);
-                    true
-                }
-                None => false,
-            }
-        }
-        Value::Object(map) => {
-            let Some(properties) = object.get("properties").and_then(Value::as_object) else {
-                return false;
-            };
-            let mut changed = false;
-            for (key, item) in map.iter_mut() {
-                if let Some(item_schema) = properties.get(key) {
-                    changed |= truncate_over_long_strings(item, item_schema, root, depth + 1);
-                }
-            }
-            changed
-        }
-        Value::Array(items) => {
-            let Some(item_schema) = object.get("items").filter(|items| items.is_object()) else {
-                return false;
-            };
-            let mut changed = false;
-            for item in items {
-                changed |= truncate_over_long_strings(item, item_schema, root, depth + 1);
-            }
-            changed
-        }
-        _ => false,
     }
 }
 

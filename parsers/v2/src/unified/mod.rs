@@ -59,6 +59,7 @@ pub mod harmony;
 pub mod hermes;
 pub mod kimi_k2;
 pub mod kimi_k3;
+mod max_length_cut;
 pub mod minimax_m3;
 pub mod mistral;
 pub mod muse_glimmer;

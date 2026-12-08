@@ -2238,8 +2238,10 @@ impl NativeUnified for KimiK3Native {
 }
 
 /// Build a native and guided Kimi K3 parser for one request stream.
-pub(crate) fn kimi_k3_unified(_tools: &[Tool]) -> Box<dyn UnifiedParser> {
-    Box::new(GuidedRouted::new(KimiK3Native::new()))
+pub(crate) fn kimi_k3_unified(tools: &[Tool]) -> Box<dyn UnifiedParser> {
+    // The structural tag leaves string maxLength out of the grammar; cut over-long
+    // strings the way the v1 parser does.
+    super::max_length_cut::wrap(tools, Box::new(GuidedRouted::new(KimiK3Native::new())))
 }
 
 const GUIDED_COMPETITORS: &[&str] = &[

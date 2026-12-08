@@ -1418,6 +1418,83 @@ fn response_elements(response_content: Format) -> Vec<Format> {
     ]
 }
 
+/// Whether a tool's parameters bound a string with `maxLength`, which the K3
+/// structural tag leaves out of the grammar (see [`cut_strings_to_max_length`]).
+pub fn has_string_max_length(schema: &Value) -> bool {
+    match schema {
+        Value::Object(map) => {
+            map.contains_key("maxLength") || map.values().any(has_string_max_length)
+        }
+        Value::Array(items) => items.iter().any(has_string_max_length),
+        _ => false,
+    }
+}
+
+/// Cut strings in tool-call `arguments` to their schema's `maxLength`, following
+/// `properties`, object `items`, and local `$ref`; returns whether anything was cut.
+///
+/// The K3 structural tag leaves string `maxLength` out of the grammar (a counted
+/// repeat stalls XGrammar's mask fill), so a string can run past its bound. The cut
+/// value is the one a grammar enforcing `maxLength` would produce.
+pub fn cut_strings_to_max_length(arguments: &mut Value, schema: &Value) -> bool {
+    cut_strings(arguments, schema, schema, 0)
+}
+
+fn cut_strings(value: &mut Value, schema: &Value, root: &Value, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some(object) = schema.as_object() else {
+        return false;
+    };
+    if let Some(target) = object
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|reference| resolve_local_ref(reference, root))
+    {
+        return cut_strings(value, target, root, depth + 1);
+    }
+    match value {
+        Value::String(text) => {
+            let Some(max) = object.get("maxLength").and_then(Value::as_u64) else {
+                return false;
+            };
+            let max = usize::try_from(max).unwrap_or(usize::MAX);
+            // JSON Schema counts code points, as `chars()` does.
+            match text.char_indices().nth(max) {
+                Some((cut, _)) => {
+                    text.truncate(cut);
+                    true
+                }
+                None => false,
+            }
+        }
+        Value::Object(map) => {
+            let Some(properties) = object.get("properties").and_then(Value::as_object) else {
+                return false;
+            };
+            let mut changed = false;
+            for (key, item) in map.iter_mut() {
+                if let Some(item_schema) = properties.get(key) {
+                    changed |= cut_strings(item, item_schema, root, depth + 1);
+                }
+            }
+            changed
+        }
+        Value::Array(items) => {
+            let Some(item_schema) = object.get("items").filter(|items| items.is_object()) else {
+                return false;
+            };
+            let mut changed = false;
+            for item in items {
+                changed |= cut_strings(item, item_schema, root, depth + 1);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
