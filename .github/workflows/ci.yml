@@ -8,12 +8,10 @@ on:
     branches:
       - main
       - "pull-request/[0-9]+"
-      # DeepInfra: the fork's integration branch.
-      - di-main
-  # DeepInfra: the fork has no copy-pr-bot mirror, so PRs into di-main run CI directly.
-  pull_request:
-    branches:
-      - di-main
+      # DeepInfra: every fork branch, di-main and PR branches included. The fork has no
+      # copy-pr-bot mirror, and a pull_request run tests a temporary merge commit, which
+      # fails the conformance publication's same-commit check; a push run tests the commit.
+      - "**"
   workflow_dispatch:
 
 permissions:
