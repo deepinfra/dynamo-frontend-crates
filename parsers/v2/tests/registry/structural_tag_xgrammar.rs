@@ -1855,3 +1855,96 @@ fn muse_raw_string_bounds_xgrammar() {
         assert_parser(case);
     }
 }
+
+fn k3_call(city: &str) -> String {
+    format!(
+        "<|open|>tools<|sep|><|open|>call tool=\"weather\" index=\"1\"<|sep|><|open|>argument key=\"city\" type=\"string\"<|sep|>{city}<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>"
+    )
+}
+
+fn k3_raw_string_cases() -> Vec<Case> {
+    let bounded = json!({"type":"string", "minLength":3, "maxLength":8});
+    let exact_two = json!({"type":"string", "minLength":2, "maxLength":2});
+    let empty = json!({"type":"string", "minLength":0, "maxLength":0});
+    let min_only = json!({"type":"string", "minLength":3});
+    let max_only = json!({"type":"string", "maxLength":4});
+    let samples: [(&str, &Value, &str, bool); 20] = [
+        ("bounded-word", &bounded, "Rome", true),
+        ("bounded-lt-space", &bounded, "a < b", true),
+        ("bounded-double-lt", &bounded, "a << b", true),
+        ("bounded-at-max", &bounded, "Brussels", true),
+        ("bounded-under-min", &bounded, "Ro", false),
+        ("bounded-over-max", &bounded, "Rome, Italy", false),
+        ("bounded-special-open", &bounded, "a<|sep|>b", false),
+        ("bounded-unicode", &bounded, "東京🙂", true),
+        ("exact-two-lt-letter", &exact_two, "<a", true),
+        ("exact-two-letters", &exact_two, "ab", true),
+        ("exact-two-three", &exact_two, "abc", false),
+        ("exact-two-lt-overflow", &exact_two, "a<b", false),
+        ("empty", &empty, "", true),
+        ("empty-over", &empty, "a", false),
+        ("min-only-long", &min_only, &"x".repeat(5000), true),
+        ("min-only-under", &min_only, "ab", false),
+        ("max-only-at-max", &max_only, "a<b>", true),
+        ("max-only-trailing-lt", &max_only, "abc<", false),
+        ("max-only-over", &max_only, "a<b>c", false),
+        ("max-only-whitespace", &max_only, "  a ", true),
+    ];
+    let builder = structural_tag_builder_for_family("kimi_k3").unwrap();
+    let mut cases = Vec::new();
+    for (label, city, value, positive) in &samples {
+        let tools = muse_city_tools((*city).clone());
+        for (choice_label, choice) in [
+            ("required", StructuralTagToolChoice::Required),
+            ("named", StructuralTagToolChoice::Named("weather")),
+        ] {
+            let grammar = builder
+                .build(&StructuralTagContext {
+                    tool_choice: choice,
+                    tools: &tools,
+                    parallel_tool_calls: Some(false),
+                    schema_mode: StructuralTagSchemaMode::Auto,
+                    structured_output_schema: None,
+                    starts_in_reasoning: false,
+                })
+                .unwrap()
+                .expect("constrained request");
+            cases.push(Case {
+                id: format!("kimi_k3/raw-string-{choice_label}-{label}"),
+                family: "kimi_k3",
+                grammar,
+                input: k3_call(value),
+                expected: positive.then(|| {
+                    vec![UnifiedEvent::ToolCall {
+                        name: "weather".into(),
+                        arguments: json!({"city": value}),
+                    }]
+                }),
+                tools: tools.clone(),
+                reasoning: false,
+            });
+        }
+    }
+    cases
+}
+
+#[test]
+#[ignore = "requires lean Python verifier; see tests/check_structural_tag_xgrammar.py"]
+fn k3_raw_string_bounds_xgrammar() {
+    let cases = k3_raw_string_cases();
+    let requests: Vec<_> = cases
+        .iter()
+        .map(|c| json!({"id":c.id,"grammar":c.grammar,"input":c.input}))
+        .collect();
+    let results = run_xgrammar(requests);
+    let failures: Vec<_> = cases
+        .iter()
+        .zip(results)
+        .filter(|(case, result)| result["complete"] != case.expected.is_some())
+        .map(|(case, result)| format!("grammar {}: {result}", case.id))
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    for case in cases.iter().filter(|c| c.expected.is_some()) {
+        assert_parser(case);
+    }
+}

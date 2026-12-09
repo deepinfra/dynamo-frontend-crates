@@ -16,8 +16,8 @@ use anyhow::{Context, bail};
 use serde_json::{Map, Value};
 
 use super::format::{
-    AnyTextFormat, ConstStringFormat, Format, JsonSchemaFormat, JsonSchemaStyle, OptionalFormat,
-    OrFormat, RegexFormat, SequenceFormat, StarFormat, StructuralTag, TagFormat,
+    AnyTextFormat, ConstStringFormat, Format, GrammarFormat, JsonSchemaFormat, JsonSchemaStyle,
+    OptionalFormat, OrFormat, RegexFormat, SequenceFormat, StarFormat, StructuralTag, TagFormat,
     TagsWithSeparatorFormat,
 };
 use crate::Tool;
@@ -355,17 +355,14 @@ fn xtml_types(schema: &Value, root: &Value) -> Vec<&'static str> {
         .collect()
 }
 
-/// Whether string `minLength`/`maxLength` reach the grammar as written.
+/// Whether string `minLength`/`maxLength` inside JSON-typed arguments reach
+/// the grammar as written.
 ///
-/// XGrammar lowers a string length bound to a counted repeat, and its
-/// per-token mask fill for that repeat grows with every character already
-/// emitted inside the value: with the K3 tokenizer, a `maxLength: 1024`
-/// argument costs 0.3 s per token at its first character and 5.7 s after 120
-/// (XGrammar 0.2.7; 0.2.8 is no faster). Engines fill masks serially on their
-/// scheduler thread, so one such tool call stalls every request on the worker.
-/// Inside JSON-typed arguments the same bounds cost about 5 ms per token.
-/// Upper bounds and large lower bounds are therefore left out of the grammar,
-/// and `DYN_KIMI_K3_BOUNDED_STRING_REGEX=1` restores them.
+/// XGrammar lowers those bounds to counted repeats, about 5 ms of mask fill
+/// per token with the K3 tokenizer, and engines fill masks serially on their
+/// scheduler thread. Upper bounds and large lower bounds are therefore left
+/// out, and `DYN_KIMI_K3_BOUNDED_STRING_REGEX=1` restores them. Raw string
+/// arguments keep their bounds through [`bounded_string`].
 fn string_length_bounds_enforced() -> bool {
     static ENFORCED: LazyLock<bool> =
         LazyLock::new(|| std::env::var("DYN_KIMI_K3_BOUNDED_STRING_REGEX").as_deref() == Ok("1"));
@@ -373,21 +370,61 @@ fn string_length_bounds_enforced() -> bool {
 }
 
 /// The largest lower bound, or `pattern` repeat count, kept while string
-/// length bounds are left out of the grammar.
+/// length bounds are left out of the grammar. A raw string's lower bound is
+/// unrolled into rules, which compile in about 0.4 s at 64.
 const MAX_CHEAP_REPEAT: u64 = 64;
 
-/// A raw-string lower bound that stays cheap for XGrammar.
+/// The largest raw-string `maxLength` kept; a larger one is dropped, which
+/// only loosens the value.
+const MAX_STRING_MAX_LENGTH: u64 = 4096;
+
+/// A raw string argument with codepoint length bounds, or `None` when the
+/// schema has no bound the grammar keeps.
 ///
-/// `minLength: 1` written as `{1,}` costs about 100 ms of mask fill per token
-/// for the whole value, while an exact repeat followed by `*` costs that only
-/// until the bound is met and nothing after (XGrammar 0.2.8, 160k-token
-/// vocabulary). Without the bound, an empty string satisfies the grammar but
-/// not the caller's schema.
-fn cheap_min_length_regex(schema: &Map<String, Value>) -> Option<String> {
-    let min_len = schema.get("minLength")?.as_u64()?;
-    (1..=MAX_CHEAP_REPEAT)
-        .contains(&min_len)
-        .then(|| format!("{STRING_ATOM}{{{min_len}}}{STRING_ATOM}*"))
+/// Like [`STRING_ATOM`], the value is a sequence of `[^<]` and `"<" [^|]`
+/// units, so it cannot contain `<|` or end with `<`. `aK` and `bK` consume
+/// exactly one codepoint and continue with `K - 1`, `b` after a `<`, so the
+/// minimum counts codepoints. The maximum is an XGrammar rule character
+/// budget (`body[max_chars=N]`, XGrammar 0.2.6+), the construction upstream
+/// uses for Muse Spark raw strings. With the K3 tokenizer, a mask fill
+/// anywhere in a `maxLength: 1024` value costs under 2 ms on XGrammar 0.2.7
+/// and 0.2.8, against 0.2 s at its first character and 3 s after 120 for the
+/// counted regex `{0,1024}`.
+fn bounded_string(schema: &Map<String, Value>) -> Option<Format> {
+    let min = schema
+        .get("minLength")
+        .and_then(Value::as_u64)
+        .filter(|min| *min <= MAX_CHEAP_REPEAT)
+        .unwrap_or(0);
+    let max = schema
+        .get("maxLength")
+        .and_then(Value::as_u64)
+        .filter(|max| *max <= MAX_STRING_MAX_LENGTH);
+    if min == 0 && max.is_none() {
+        return None;
+    }
+    let budget = max.map_or(String::new(), |max| format!("[max_chars={max}]"));
+    let mut rules = vec![
+        "root ::= body".to_string(),
+        format!("body{budget} ::= a{min}"),
+        "a0 ::= unit*".to_string(),
+        r#"unit ::= [^<] | "<" [^|]"#.to_string(),
+        "b0 ::= [^|] a0".to_string(),
+    ];
+    for k in 1..=min {
+        let j = k - 1;
+        // `b0` needs one more codepoint, which an exact length has no room for.
+        let lt = if k == 1 && max == Some(min) {
+            String::new()
+        } else {
+            format!(r#" | "<" b{j}"#)
+        };
+        rules.push(format!("a{k} ::= [^<] a{j}{lt}"));
+        rules.push(format!("b{k} ::= [^|] a{j}"));
+    }
+    Some(Format::Grammar(GrammarFormat {
+        grammar: rules.join("\n"),
+    }))
 }
 
 /// Make a JSON-typed argument schema safe for XGrammar: drop every `pattern`
@@ -514,25 +551,6 @@ fn pattern_is_grammar_safe(pattern: &str, strip_bounds: bool) -> bool {
     true
 }
 
-fn string_length_regex(schema: &Map<String, Value>) -> Option<String> {
-    let min_len = match schema.get("minLength") {
-        Some(value) => value.as_u64()?,
-        None => 0,
-    };
-    let max_len = match schema.get("maxLength") {
-        Some(value) => Some(value.as_u64()?),
-        None => None,
-    };
-    if min_len > 4096 || max_len.is_some_and(|max_len| max_len > 4096 || min_len > max_len) {
-        return None;
-    }
-    match max_len {
-        Some(max_len) => Some(format!("{STRING_ATOM}{{{min_len},{max_len}}}")),
-        None if schema.contains_key("minLength") => Some(format!("{STRING_ATOM}{{{min_len},}}")),
-        None => None,
-    }
-}
-
 fn has_unescaped_trailing_dollar(pattern: &str) -> bool {
     let Some(prefix) = pattern.strip_suffix('$') else {
         return false;
@@ -647,12 +665,11 @@ fn string_content_format(schema: &Value) -> anyhow::Result<Option<Format>> {
         return Ok((!formats.is_empty()).then(|| one_of(formats)));
     }
 
-    let bounds_enforced = string_length_bounds_enforced();
     // A pattern XGrammar cannot take is dropped, which only loosens the value.
     let pattern = schema
         .get("pattern")
         .and_then(Value::as_str)
-        .filter(|pattern| pattern_is_grammar_safe(pattern, !bounds_enforced));
+        .filter(|pattern| pattern_is_grammar_safe(pattern, !string_length_bounds_enforced()));
 
     let enum_values = schema
         .get("enum")
@@ -729,13 +746,8 @@ fn string_content_format(schema: &Value) -> anyhow::Result<Option<Format>> {
         })));
     }
 
-    let length_pattern = if bounds_enforced {
-        string_length_regex(schema)
-    } else {
-        cheap_min_length_regex(schema)
-    };
-    if let Some(pattern) = length_pattern {
-        return Ok(Some(Format::Regex(RegexFormat { pattern })));
+    if let Some(format) = bounded_string(schema) {
+        return Ok(Some(format));
     }
 
     Ok(Some(Format::AnyText(AnyTextFormat {
@@ -1423,39 +1435,55 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn string_length_regex_enforces_min_length_without_a_maximum() {
-        let schema = json!({"type": "string", "minLength": 2});
-        assert_eq!(
-            string_length_regex(schema.as_object().unwrap()).unwrap(),
-            format!("{STRING_ATOM}{{2,}}")
-        );
-    }
-
-    #[test]
-    fn string_length_bounds_stay_out_of_the_grammar() {
+    fn raw_string_bounds_use_a_character_budget() {
         let format =
             |schema: Value| serde_json::to_value(string_content_format(&schema).unwrap()).unwrap();
+        for (schema, body) in [
+            (
+                json!({"type": "string", "maxLength": 8}),
+                "body[max_chars=8] ::= a0",
+            ),
+            (
+                json!({"type": "string", "minLength": 1, "maxLength": 1024}),
+                "body[max_chars=1024] ::= a1",
+            ),
+            (json!({"type": "string", "minLength": 64}), "body ::= a64"),
+            (
+                json!({"type": "string", "minLength": 65, "maxLength": 4096}),
+                "body[max_chars=4096] ::= a0",
+            ),
+            (
+                json!({"type": "string", "minLength": 0, "maxLength": 0}),
+                "body[max_chars=0] ::= a0",
+            ),
+        ] {
+            let value = format(schema.clone());
+            assert_eq!(value["type"], "grammar", "{schema}");
+            let grammar = value["grammar"].as_str().unwrap();
+            assert!(
+                grammar.lines().any(|line| line == body),
+                "{schema}: {grammar}"
+            );
+        }
+        // An exact length cannot end with a `<` that needs one more codepoint.
+        let exact = format(json!({"type": "string", "minLength": 2, "maxLength": 2}));
+        let grammar = exact["grammar"].as_str().unwrap();
+        assert!(
+            grammar.lines().any(|line| line == "a1 ::= [^<] a0"),
+            "{grammar}"
+        );
+        assert!(
+            grammar
+                .lines()
+                .any(|line| line == r#"a2 ::= [^<] a1 | "<" b1"#),
+            "{grammar}"
+        );
+        // Bounds the grammar does not keep leave an unconstrained value.
         for schema in [
-            json!({"type": "string", "maxLength": 8}),
-            json!({"type": "string", "minLength": 0, "maxLength": 1024}),
+            json!({"type": "string", "minLength": 0, "maxLength": 5000}),
             json!({"type": "string", "minLength": 65}),
         ] {
             assert_eq!(format(schema.clone())["type"], "any_text", "{schema}");
-        }
-        // A small lower bound stays, as an exact repeat rather than `{n,}`.
-        for (min, schema) in [
-            (
-                1,
-                json!({"type": "string", "minLength": 1, "maxLength": 1024}),
-            ),
-            (64, json!({"type": "string", "minLength": 64})),
-        ] {
-            let value = format(schema.clone());
-            assert_eq!(value["type"], "regex", "{schema}");
-            assert_eq!(
-                value["pattern"],
-                format!("{STRING_ATOM}{{{min}}}{STRING_ATOM}*")
-            );
         }
     }
 

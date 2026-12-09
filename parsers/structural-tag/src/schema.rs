@@ -525,7 +525,11 @@ pub fn canonicalize_embedded_schemas(format: &mut Format) {
         }
         Format::Optional(optional) => canonicalize_embedded_schemas(&mut optional.content),
         Format::Star(star) => canonicalize_embedded_schemas(&mut star.content),
-        Format::AnyTokens(_) | Format::AnyText(_) | Format::ConstString(_) | Format::Regex(_) => {}
+        Format::AnyTokens(_)
+        | Format::AnyText(_)
+        | Format::ConstString(_)
+        | Format::Regex(_)
+        | Format::Grammar(_) => {}
     }
 }
 

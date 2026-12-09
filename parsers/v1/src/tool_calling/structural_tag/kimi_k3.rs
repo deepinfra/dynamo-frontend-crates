@@ -488,14 +488,24 @@ mod tests {
 
         assert_eq!(arguments[0]["content"]["type"], "or");
         assert_eq!(arguments[0]["content"]["elements"][0]["value"], "fast");
-        // Length bounds stay out of the grammar; see `string_length_bounds_never_reach_the_grammar`.
-        assert_eq!(arguments[1]["content"]["type"], "any_text");
+        assert_eq!(arguments[1]["content"]["type"], "grammar");
+        assert!(
+            arguments[1]["content"]["grammar"]
+                .as_str()
+                .unwrap()
+                .contains("body[max_chars=8] ::= a0")
+        );
         assert_eq!(arguments[2]["content"]["pattern"], "(?:item-[0-9]+)");
-        assert_eq!(arguments[3]["content"]["type"], "any_text");
+        assert!(
+            arguments[3]["content"]["grammar"]
+                .as_str()
+                .unwrap()
+                .contains("body[max_chars=0] ::= a0")
+        );
     }
 
     #[test]
-    fn string_length_bounds_never_reach_the_grammar() {
+    fn raw_string_bounds_use_a_budget_and_json_string_bounds_stay_out() {
         let tools = vec![ToolDefinition {
             name: "save".to_string(),
             parameters: Some(json!({
@@ -525,9 +535,9 @@ mod tests {
                 !text.contains("{1,1024}") && !text.contains("{0,1024}"),
                 "{text}"
             );
-            // Small lower bounds stay: the top-level `query` as an exact repeat,
-            // the nested one as `minLength`.
-            assert!(text.contains("{1}(?:[^<]|<[^|])*"), "{text}");
+            // The raw `query` keeps both bounds as a character budget; inside
+            // the JSON-typed `doc` only the small lower bound stays.
+            assert!(text.contains("body[max_chars=1024] ::= a1"), "{text}");
             assert_eq!(text.matches("\"minLength\":1").count(), 1, "{text}");
             // A property named `maxLength` is data, not a keyword: it stays.
             assert_eq!(text.matches("\"maxLength\":").count(), 1, "{text}");

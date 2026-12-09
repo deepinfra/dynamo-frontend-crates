@@ -207,6 +207,7 @@ pub(super) fn import_native(
         }),
         native::Format::ConstString(f) => Format::ConstString(ConstStringFormat { value: f.value }),
         native::Format::Regex(f) => Format::Regex(f),
+        native::Format::Grammar(f) => Format::Grammar(GrammarFormat { grammar: f.grammar }),
         native::Format::Optional(f) => Format::Optional(NestedFormat {
             content: Box::new(import_native(*f.content, any_order)),
         }),

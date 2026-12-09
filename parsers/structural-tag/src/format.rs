@@ -57,6 +57,8 @@ pub enum Format {
     Or(OrFormat),
     /// `{"type": "star", "content": ...}`
     Star(StarFormat),
+    /// `{"type": "grammar", "grammar": ...}`
+    Grammar(GrammarFormat),
 }
 
 /// `tag` format: `begin + content + end`.
@@ -154,6 +156,12 @@ pub struct ConstStringFormat {
 #[derive(Debug, Clone, Serialize)]
 pub struct RegexFormat {
     pub pattern: String,
+}
+
+/// Text matching an XGrammar EBNF grammar whose start rule is `root`.
+#[derive(Debug, Clone, Serialize)]
+pub struct GrammarFormat {
+    pub grammar: String,
 }
 
 /// An optional child format.
