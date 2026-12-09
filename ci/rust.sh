@@ -104,4 +104,6 @@ run 'Parser recovery work bounds' cargo test --locked -p dynamo-parsers-v2 --fea
 run 'Doctests' cargo test --workspace --doc --locked
 run 'Protocol schema' cargo test -p dynamo-protocols --features protocol-schema --locked
 run 'Clippy' cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-run 'Publishability' cargo publish --workspace --dry-run --locked
+# DeepInfra: the fork's CI sets DI_SKIP_PUBLISH_DRY_RUN. The fork never publishes and is consumed by git
+# commit, and the dry-run builds each crate against its siblings' crates.io releases, failing cross-crate changes.
+[[ -n "${DI_SKIP_PUBLISH_DRY_RUN:-}" ]] || run 'Publishability' cargo publish --workspace --dry-run --locked
