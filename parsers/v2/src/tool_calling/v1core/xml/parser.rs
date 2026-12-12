@@ -1462,6 +1462,7 @@ mod integral_number_tests {
 #[cfg(test)]
 mod schema_composition_tests {
     use super::*;
+    use crate::tool_calling::arguments::schema::scope::RefScope;
     use serde_json::json;
 
     fn one_param(name: &str, schema: Value) -> HashMap<String, SchemaCoercion> {
@@ -1773,8 +1774,9 @@ mod schema_composition_tests {
         let root = repeated_reference_dag();
         let negated = json!({"$ref": "#/$defs/l0_0"});
         let mut remaining = 4096usize;
+        let scope = RefScope::new(&root);
         let types = exact_schema_types(
-            &root,
+            &scope,
             &negated,
             0,
             &mut remaining,
@@ -1788,7 +1790,7 @@ mod schema_composition_tests {
 
         let mut remaining = 32usize;
         let exhausted = exact_schema_types(
-            &root,
+            &scope,
             &negated,
             0,
             &mut remaining,

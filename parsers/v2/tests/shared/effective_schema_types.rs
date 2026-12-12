@@ -365,7 +365,7 @@ fn beam_preserves_declared_coercion_preference() {
 }
 
 #[test]
-fn glm_enum_hints_preserve_native_string_ambiguity() {
+fn glm_enum_hints_follow_the_json_first_policy() {
     for (schema, raw, expected) in [
         (json!({"enum":[1,2,4]}), "2", json!(2)),
         (json!({"enum":[true,false]}), "true", json!(true)),

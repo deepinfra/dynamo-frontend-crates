@@ -1788,10 +1788,11 @@
       ]
     },
     "value": 42,
+    "v1_value": "42",
     "raw": "42",
     "grammar": false,
     "conformance": false,
-    "note": "A string enum admits the string reading only for its members, so 42 takes the integer branch; parser-only control."
+    "note": "The enum restricts the string branch to \"auto\", so only the integer admits 42. v1 keeps its legacy string hint, the schema-invalid \"42\" (v1_value)."
   },
   {
     "name": "type_array_string_integer",
@@ -1802,6 +1803,7 @@
       ]
     },
     "value": "42",
+    "text_value": 42,
     "raw": "42"
   },
   {
@@ -1873,6 +1875,7 @@
       ]
     },
     "value": "42",
+    "text_value": 42,
     "raw": "42"
   },
   {
@@ -1888,6 +1891,9 @@
       ]
     },
     "value": "{\"x\":1}",
+    "text_value": {
+      "x": 1
+    },
     "raw": "{\"x\":1}",
     "xgrammar_min": "0.2.7"
   },
