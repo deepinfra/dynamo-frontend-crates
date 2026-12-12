@@ -295,7 +295,13 @@ fn inexact_floats_do_not_match_float_literals() {
     );
     let schema = object(json!({"anyOf": [{"enum": [1.5]}, {"type": "string"}]}));
     // An equal spelling such as `1.50` still matches; arbitrary precision keeps it.
-    assert_eq!(glm47(schema, "1.50")["value"].as_f64(), Some(1.5));
+    // This fork keeps di-main's GLM-4.7 rule (prefer the string branch for bare text);
+    // upstream 39f347c0 reads admitted JSON first. MiniMax-M3 follows upstream.
+    assert_eq!(glm47(schema.clone(), "1.50"), json!({"value": "1.50"}));
+    assert_eq!(
+        minimax_m3(schema, "<value>1.50</value>")["value"].as_f64(),
+        Some(1.5)
+    );
     // Inside an object or array, too.
     let raw = r#"{"n":1.00000000000000000001}"#;
     let schema = object(json!({"anyOf": [{"const": {"n": 1.0}}, {"type": "string"}]}));
@@ -358,8 +364,9 @@ fn large_floats_match_literals_and_multiples_by_their_written_value() {
 #[test]
 fn large_floats_without_literals_stay_numbers() {
     let schema = object(json!({"type": ["string", "number"]}));
-    let value = glm47(schema.clone(), "1e30")["value"].clone();
-    assert!(value.is_number(), "{value}");
+    // This fork keeps di-main's GLM-4.7 rule (prefer the string branch for bare text);
+    // upstream 39f347c0 reads admitted JSON first. MiniMax-M3 follows upstream.
+    assert_eq!(glm47(schema.clone(), "1e30"), json!({"value": "1e30"}));
     let value = minimax_m3(schema, "<value>1e30</value>")["value"].clone();
     assert!(value.is_number(), "{value}");
 }
@@ -372,9 +379,11 @@ fn numeric_bounds_select_the_union_branch() {
         {"type": "integer", "minimum": 0}
     ]}));
     for (text, want) in [("42", json!(42)), ("-5", json!("-5"))] {
+        // This fork keeps di-main's GLM-4.7 rule (prefer the string branch for bare text);
+        // upstream 39f347c0 reads admitted JSON first. MiniMax-M3 follows upstream.
         assert_eq!(
             glm47(schema.clone(), text),
-            json!({"value": want}),
+            json!({"value": text}),
             "glm47 {text}"
         );
         assert_eq!(

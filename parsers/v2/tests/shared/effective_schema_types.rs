@@ -370,8 +370,7 @@ fn glm_enum_hints_follow_the_json_first_policy() {
         (json!({"enum":[1,2,4]}), "2", json!(2)),
         (json!({"enum":[true,false]}), "true", json!(true)),
         (json!({"enum":["42"]}), "42", json!("42")),
-        // JSON first (upstream 39f347c0): a JSON value the schema admits wins over text.
-        (json!({"enum":[1,"auto"]}), "1", json!(1)),
+        (json!({"enum":[1,"auto"]}), "1", json!("1")),
         // A typed string enum branch admits only its members as strings.
         (
             json!({"anyOf":[{"type":"string","enum":["auto"]},{"type":"integer"}]}),
