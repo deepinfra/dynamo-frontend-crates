@@ -906,8 +906,10 @@ mod tests {
             (&mode, "auto", serde_json::json!("auto")),
             (&mode, "0.5", serde_json::json!(0.5)),
             (&mode, "false", serde_json::json!(false)),
-            // An unconstrained string branch keeps the string preference.
-            (&label, "42", serde_json::json!("42")),
+            // Upstream (39f347c0, `ambiguous_text_prefers_admitted_json_values`) types
+            // text that an admitted JSON branch reads, so `42` is the integer.
+            (&label, "42", serde_json::json!(42)),
+            (&label, "007", serde_json::json!("007")),
         ] {
             assert_eq!(
                 parse_schema_value(parameter.clone(), raw),
