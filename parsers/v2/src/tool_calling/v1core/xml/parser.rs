@@ -627,6 +627,38 @@ struct SchemaCoercion {
     direct_type: Option<String>,
     allowed_types: HashSet<SchemaType>,
     has_type_constraints: bool,
+    /// The schema names `null` the way vLLM's response parser reads it (see
+    /// [`declares_null`]), even where `allowed_types` is unconstrained.
+    declares_null: bool,
+}
+
+/// vLLM's `_schema_types`: `type` (string or list), every `anyOf`/`oneOf` branch,
+/// and `nullable`. No `$ref`, `allOf` or `const`. True when that list has `null`.
+fn declares_null(schema: &Value) -> bool {
+    let Some(object) = schema.as_object() else {
+        return false;
+    };
+    let typed_null = match object.get("type") {
+        Some(Value::String(name)) => name == "null",
+        Some(Value::Array(names)) => names.iter().any(|name| name == "null"),
+        _ => false,
+    };
+    typed_null
+        || ["anyOf", "oneOf"].iter().any(|union| {
+            object
+                .get(*union)
+                .and_then(Value::as_array)
+                .is_some_and(|choices| choices.iter().any(declares_null))
+        })
+        // Python truthiness of `nullable`.
+        || object.get("nullable").is_some_and(|nullable| match nullable {
+            Value::Null => false,
+            Value::Bool(flag) => *flag,
+            Value::Number(number) => number.as_f64() != Some(0.0),
+            Value::String(text) => !text.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(fields) => !fields.is_empty(),
+        })
 }
 
 impl SchemaCoercion {
@@ -641,6 +673,7 @@ impl SchemaCoercion {
             direct_type,
             allowed_types,
             has_type_constraints,
+            declares_null: declares_null(schema),
         }
     }
 
@@ -758,6 +791,15 @@ fn convert_prepared_param_value(
         }) {
             return Value::String(param_value).into();
         }
+        return Value::Null.into();
+    }
+    // Python's spelling of null: vLLM's response parser reads `None` (after strip) as
+    // null for any parameter whose schema admits null, before trying `string`.
+    if param_value.trim() == "None"
+        && param_config.get(param_name).is_some_and(|schema| {
+            schema.allowed_types.contains(&SchemaType::Null) || schema.declares_null
+        })
+    {
         return Value::Null.into();
     }
 
