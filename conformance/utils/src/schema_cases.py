@@ -160,11 +160,16 @@ def schema_description(case: dict[str, Any]) -> str:
 # admits wins over the string. `text_value` records that result where it differs
 # from the authored value. Beam's model builder reference types text the same way.
 JSON_FIRST_FAMILIES = ("qwen3", "qwen3_coder", "nemotron_nano", "beam", "glm47", "minimax_m3")
+# di-main keeps GLM-4.7 on "prefer the string branch" (parsers-v2 glm47_parser.rs): where the
+# schema admits the text as a string, the text stays a string, so its authored value stands.
+STRING_FIRST_FAMILIES = ("glm47",)
 
 
 def schema_arguments(family: str, case: dict[str, Any]) -> dict[str, Any]:
     # Explicitly typed and JSON grammars carry the authored type on the wire.
     family = unified_grammar_family(family)
+    if family in STRING_FIRST_FAMILIES:
+        return {"value": copy.deepcopy(case["value"])}
     if family in JSON_FIRST_FAMILIES:
         return {"value": copy.deepcopy(case.get("text_value", case["value"]))}
     # MiniMax M2 prefers parsed JSON only for the ambiguous constant unions.

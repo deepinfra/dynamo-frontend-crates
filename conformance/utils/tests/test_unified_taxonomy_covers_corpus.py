@@ -39,7 +39,7 @@ import pytest  # noqa: E402
 import yaml  # noqa: E402
 
 import gen_unified_golden as G  # noqa: E402
-from schema_cases import CONFORMANCE_CASES, JSON_FIRST_FAMILIES, XML_COMPATIBILITY_CASES, schema_arguments  # noqa: E402
+from schema_cases import CONFORMANCE_CASES, JSON_FIRST_FAMILIES, STRING_FIRST_FAMILIES, XML_COMPATIBILITY_CASES, schema_arguments  # noqa: E402
 import unified_history  # noqa: E402
 import unified_archives
 from fixture_test_support import retained_source_bytes
@@ -2787,6 +2787,9 @@ def _assert_input_carries_events(family: str, scenario: str, case: dict) -> None
                     )
                     if family == "qwen3":
                         json_first = not isinstance(decoded, str)
+                    if G.unified_grammar_family(family) in STRING_FIRST_FAMILIES:
+                        # di-main GLM-4.7: text the schema admits as a string stays a string.
+                        json_first = False
                     if json_first or (
                         family != "qwen3" and not matches_schema(value, schema, parameters)
                     ):
