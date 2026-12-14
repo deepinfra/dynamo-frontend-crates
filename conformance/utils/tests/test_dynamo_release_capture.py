@@ -20,6 +20,7 @@ import capture_dynamo_unified_batch
 import capture_sources
 from capture_dynamo_versions import coverage_inventory, freeze_adapters, validate_adapter_binding, validate_frozen_adapters, validate_source_identity
 import gen_unified_golden as golden
+from impls import V1_UNAVAILABLE_FAMILIES
 import unified_history
 from replay_latest import PINNED_LATEST_V1
 import generation_workers
@@ -29,6 +30,7 @@ from replay_latest import latest_records
 from viewer_codec import typed_equal
 from capture_unified_job import build_job
 from import_peer_unified import digest, import_capture, import_captures, import_capture_groups
+from conformance.utils.tests import MODEL_CONTRACTS
 from conformance.utils.tests.test_unified_history import _change, _request, _write_capture, _write_family
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -168,8 +170,20 @@ def test_v1_history_covers_registered_families_and_refreshes_current_snapshots()
     }
     families = {path.parent.name for path in (store / "families").glob("*/inputs_and_golden.yaml")}
     assert families == set(registry)
-    assert {"llama3_json", "qwen25"} <= legacy_families
+    # Published v1 probes consume text; model-bound admitted pieces have no v1 capture.
+    batch_families = {family for family in families
+                      if registry[family].get("input_mode") != "admitted_pieces"}
+    # Declared unavailable families omit both versionless v1 Latest files.
+    no_parser = V1_UNAVAILABLE_FAMILIES
+    assert no_parser and no_parser <= batch_families
     implementations = {"dynamo_v1", "dynamo_v1_jail"}
+    for family in no_parser:
+        for implementation in implementations:
+            latest = store / "families" / family / f"{implementation}.yaml"
+            assert not latest.exists(), latest
+        assert "dynamo_v1" not in registry[family].get("capture_pipelines", {}), family
+    batch_families -= no_parser
+    assert {"llama3_json", "qwen25"} <= legacy_families
     for path in (store / "families").glob("*/dynamo_v1*.yaml"):
         identity = unified_history.source_identity(path.relative_to(store).as_posix())
         if identity["implementation"] in implementations:
@@ -177,9 +191,9 @@ def test_v1_history_covers_registered_families_and_refreshes_current_snapshots()
     current = capture_sources.current(ROOT)
     assert {(row["family"], row["implementation"], row["version"]) for row in current["captures"]
             if row["implementation"] in implementations} == {
-        (family, implementation, PINNED_LATEST_V1) for family in families for implementation in implementations
+        (family, implementation, PINNED_LATEST_V1) for family in batch_families for implementation in implementations
     }
-    for family in sorted(families):
+    for family in sorted(batch_families):
         authored = unified_history.load_yaml(store / "families" / family / "inputs_and_golden.yaml")
         active = {key: case for key, case in authored["cases"].items() if case["lifecycle"] == "active"}
         if family in legacy_families:
@@ -549,7 +563,11 @@ def test_parallel_store_emission_matches_serial_bytes(v2_capture, tmp_path):
 def test_structural_tool_recovery_agrees_with_shared_corpus_policy(family):
     cases = golden.build_cases(family)
     call = {"kind": "tool_call", "name": "get_weather", "arguments": {"city": "Paris"}}
-    if golden._MANIFEST[family].get("shared_scenarios"):
+    if family == "ergo":
+        # CONTROL call framing inside reasoning is data until its reasoning closer.
+        expected = MODEL_CONTRACTS["ergoRetainedNativeExamples"]["tool_in_reason"]
+        expected_with_text = MODEL_CONTRACTS["ergoRetainedNativeExamples"]["tool_in_reason_with_text"]
+    elif golden._MANIFEST[family].get("shared_scenarios"):
         expected = [
             {"kind": "reasoning", "text": "I should check. "}, call,
             {"kind": "reasoning", "text": " now answer"},
