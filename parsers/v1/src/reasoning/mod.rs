@@ -17,7 +17,9 @@ pub use gemma4_parser::Gemma4ReasoningParser;
 pub(crate) use gpt_oss_parser::recover_stranded_header_text;
 pub use gpt_oss_parser::{GptOssReasoningParser, harmony_terminator_token_ids};
 pub use granite_parser::GraniteReasoningParser;
-pub use inkling_parser::{InklingReasoningParser, text_headed_calls_enabled as inkling_text_headed_calls_enabled};
+pub use inkling_parser::{
+    InklingReasoningParser, text_headed_calls_enabled as inkling_text_headed_calls_enabled,
+};
 pub use minimax_append_think_parser::MiniMaxAppendThinkParser;
 
 /// Kimi-K2/K2.5 tool-call section marker. Shared between the `kimi_k25` reasoning-parser
@@ -77,6 +79,9 @@ fn get_reasoning_parser_map() -> &'static HashMap<&'static str, ReasoningParserT
         map.insert("kimi_k3", ReasoningParserType::KimiK3);
         map.insert("kimi-k3", ReasoningParserType::KimiK3);
         map.insert("step3", ReasoningParserType::Step3);
+        // Step-5 (suffixed control tokens): the generation prompt pre-fills
+        // `<think_24b82c79>`, so the completion starts inside reasoning.
+        map.insert("step5", ReasoningParserType::Step5);
         map.insert("mistral", ReasoningParserType::Mistral);
         map.insert("granite", ReasoningParserType::Granite);
         map.insert("nemotron_nano", ReasoningParserType::DeepseekR1); // nemotron nano is ...</think>
@@ -243,6 +248,7 @@ pub trait ReasoningParser: Send + std::fmt::Debug {
 pub enum ReasoningParserType {
     DeepseekR1,
     Step3,
+    Step5,
     Basic,
     GptOss,
     Qwen,
@@ -355,6 +361,17 @@ impl ReasoningParserType {
             },
             ReasoningParserType::Step3 => ReasoningParserWrapper {
                 parser: Box::new(force_reasoning_basic_parser),
+            },
+            ReasoningParserType::Step5 => ReasoningParserWrapper {
+                parser: Box::new(
+                    BasicReasoningParser::new(
+                        crate::tool_calling::config::STEP5_THINK_START.into(),
+                        crate::tool_calling::config::STEP5_THINK_END.into(),
+                        true,
+                        true,
+                    )
+                    .with_tool_start_token(crate::tool_calling::config::STEP5_TOOL_CALL_START),
+                ),
             },
             ReasoningParserType::Basic => ReasoningParserWrapper {
                 parser: Box::new(basic_parser),
@@ -872,6 +889,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_step5_reasoning_forced_and_suffixed() {
+        // Prompt pre-fills `<think_24b82c79>`; the completion is reasoning then the end tag.
+        let mut parser = ReasoningParserType::get_reasoning_parser_from_name("step5");
+        let r = parser.detect_and_parse_reasoning("plan it</think_24b82c79>The answer is 4.", &[]);
+        assert_eq!(r.reasoning_text.trim(), "plan it");
+        assert_eq!(r.normal_text, "The answer is 4.");
+
+        // Streaming, end tag split across chunks.
+        let mut parser = ReasoningParserType::get_reasoning_parser_from_name("step5");
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        for chunk in ["think", "ing</think", "_24b82", "c79>Hi", " there"] {
+            let r = parser.parse_reasoning_streaming_incremental(chunk, &[]);
+            reasoning.push_str(&r.reasoning_text);
+            content.push_str(&r.normal_text);
+        }
+        let tail = parser.finish_reasoning_stream();
+        reasoning.push_str(&tail.reasoning_text);
+        content.push_str(&tail.normal_text);
+        assert_eq!(reasoning, "thinking");
+        assert_eq!(content, "Hi there");
+
+        // Plain `</think>` is ordinary text for this tokenizer: no split.
+        let mut parser = ReasoningParserType::get_reasoning_parser_from_name("step5");
+        let r = parser.detect_and_parse_reasoning("a</think>b", &[]);
+        assert_eq!(r.normal_text, "");
+    }
+
+    #[test]
+    fn test_step5_reasoning_ends_at_tool_call() {
+        let mut parser = ReasoningParserType::get_reasoning_parser_from_name("step5");
+        let r = parser.detect_and_parse_reasoning(
+            "need weather</think_24b82c79><tool_call_24b82c79>\n<function=f>\n</function>\n</tool_call_24b82c79>",
+            &[],
+        );
+        assert_eq!(r.reasoning_text.trim(), "need weather");
+        assert!(
+            r.normal_text.starts_with("<tool_call_24b82c79>"),
+            "{:?}",
+            r.normal_text
+        );
+    }
+
     #[test] // registry helper
     fn test_get_available_reasoning_parsers() {
         let parsers = get_available_reasoning_parsers();
@@ -894,6 +954,7 @@ mod tests {
             "kimi_k3",
             "kimi-k3",
             "step3",
+            "step5",
             "mistral",
             "granite",
             "nemotron_nano",

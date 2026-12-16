@@ -61,6 +61,7 @@ pub fn get_tool_parser_map() -> &'static HashMap<&'static str, ToolCallConfig> {
         map.insert("deepseek-v4", ToolCallConfig::deepseek_v4());
         map.insert("deepseekv4", ToolCallConfig::deepseek_v4());
         map.insert("qwen3_coder", ToolCallConfig::qwen3_coder());
+        map.insert("step5", ToolCallConfig::step5());
         map.insert("jamba", ToolCallConfig::jamba());
         map.insert("minimax_m2", ToolCallConfig::minimax_m2());
         map.insert("minimax_m3", ToolCallConfig::minimax_m3());
@@ -504,6 +505,7 @@ mod tests {
             "deepseek-v4",
             "deepseekv4",
             "qwen3_coder",
+            "step5",
             "jamba",
             "nemotron_nano",
             "minimax_m2",
@@ -3075,6 +3077,43 @@ mod xml_parser_tests {
     fn extract_name_and_args(call: ToolCallResponse) -> (String, serde_json::Value) {
         let args: serde_json::Value = serde_json::from_str(&call.function.arguments).unwrap();
         (call.function.name, args)
+    }
+
+    #[tokio::test]
+    async fn test_step5_suffixed_tool_call() {
+        let input = "<tool_call_24b82c79>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call_24b82c79>";
+        let (result, content) = detect_and_parse_tool_call(input, Some("step5"), None)
+            .await
+            .unwrap();
+        assert_eq!(content, Some("".to_string()));
+        assert_eq!(result.len(), 1);
+        let (name, args) = extract_name_and_args(result[0].clone());
+        assert_eq!(name, "get_weather");
+        assert_eq!(args["city"], "Paris");
+    }
+
+    #[tokio::test]
+    async fn test_step5_parallel_tool_calls_with_prefix_text() {
+        let input = "Let me check.<tool_call_24b82c79>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call_24b82c79><tool_call_24b82c79>\n<function=b>\n<parameter=y>\ntwo\n</parameter>\n</function>\n</tool_call_24b82c79>";
+        let (result, content) = detect_and_parse_tool_call(input, Some("step5"), None)
+            .await
+            .unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(extract_name_and_args(result[0].clone()).0, "a");
+        assert_eq!(extract_name_and_args(result[1].clone()).0, "b");
+        let content = content.unwrap_or_default();
+        assert!(content.starts_with("Let me check."), "{content:?}");
+        assert!(!content.contains("_24b82c79"), "{content:?}");
+    }
+
+    #[tokio::test]
+    async fn test_step5_plain_text_passthrough() {
+        let input = "No tools needed: the answer is 4.";
+        let (result, content) = detect_and_parse_tool_call(input, Some("step5"), None)
+            .await
+            .unwrap();
+        assert!(result.is_empty());
+        assert_eq!(content, Some(input.to_string()));
     }
 
     #[tokio::test]

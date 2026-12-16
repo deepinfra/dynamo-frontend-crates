@@ -7,6 +7,12 @@ use super::structural_tag::{
     DsmlToolCallsConfig, StructuralTagBuilder, TOOL_NAME_PLACEHOLDER, TriggeredTagsConfig,
 };
 
+/// Step-5 control tokens (`stepfun-ai/Step-5` tokenizer, suffix `_24b82c79`).
+pub const STEP5_TOOL_CALL_START: &str = "<tool_call_24b82c79>";
+pub const STEP5_TOOL_CALL_END: &str = "</tool_call_24b82c79>";
+pub const STEP5_THINK_START: &str = "<think_24b82c79>";
+pub const STEP5_THINK_END: &str = "</think_24b82c79>";
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct JsonParserConfig {
     /// Start token for individual tool calls (e.g., `<TOOLCALL>`)
@@ -781,6 +787,37 @@ impl ToolCallConfig {
                     content_style: JsonSchemaStyle::QwenXml,
                     tool_call_ban_tokens: vec!["<tool_call>".to_string()],
                     reasoning_end: Some("</think>".to_string()),
+                },
+            )),
+        }
+    }
+
+    /// StepFun Step-5: Qwen3-Coder XML (`<function=..>` / `<parameter=..>`) inside
+    /// the release's suffixed wrapper `<tool_call_24b82c79>`...`</tool_call_24b82c79>`.
+    /// Every Step-5 control token carries the `_24b82c79` suffix (tokenizer ids
+    /// 128008/128009 for the wrapper, 128799 for `</think_24b82c79>`); the plain
+    /// `<tool_call>` is ordinary text to this tokenizer, so qwen3_coder never fires.
+    pub fn step5() -> Self {
+        Self {
+            parser_config: ParserConfig::Xml(XmlParserConfig {
+                protect_code_examples: true,
+                tool_call_start_token: STEP5_TOOL_CALL_START.to_string(),
+                tool_call_end_token: STEP5_TOOL_CALL_END.to_string(),
+                passthrough_when_no_function: true,
+                backoff_when_no_wrapper: true,
+                ..XmlParserConfig::default()
+            }),
+            structural_tag_builder: Some(StructuralTagBuilder::TriggeredTags(
+                TriggeredTagsConfig {
+                    begin_template: format!(
+                        "{STEP5_TOOL_CALL_START}\n<function={}>\n",
+                        TOOL_NAME_PLACEHOLDER
+                    ),
+                    end_template: format!("\n</function>\n{STEP5_TOOL_CALL_END}"),
+                    triggers: vec![format!("{STEP5_TOOL_CALL_START}\n<function=")],
+                    content_style: JsonSchemaStyle::QwenXml,
+                    tool_call_ban_tokens: vec![STEP5_TOOL_CALL_START.to_string()],
+                    reasoning_end: Some(STEP5_THINK_END.to_string()),
                 },
             )),
         }

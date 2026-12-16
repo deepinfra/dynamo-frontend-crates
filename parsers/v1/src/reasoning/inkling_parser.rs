@@ -96,9 +96,7 @@ impl InklingReasoningParser {
 /// regular call and the name does not leak as content (vllm-private 5137d8fa5, 088bd236c).
 pub fn text_headed_calls_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("DYN_DI_INKLING2_TEXT_HEADED_CALLS").is_ok_and(|v| v == "1")
-    })
+    *ON.get_or_init(|| std::env::var("DYN_DI_INKLING2_TEXT_HEADED_CALLS").is_ok_and(|v| v == "1"))
 }
 
 enum TextHead {
@@ -938,7 +936,10 @@ mod tests {
         let (calls, rest) =
             try_tool_call_parse_inkling(normal, &InklingParserConfig::default(), None).unwrap();
         (
-            calls.into_iter().map(|c| (c.function.name, c.function.arguments)).collect(),
+            calls
+                .into_iter()
+                .map(|c| (c.function.name, c.function.arguments))
+                .collect(),
             rest.unwrap_or_default(),
         )
     }
@@ -948,14 +949,21 @@ mod tests {
         // Fail-before shape: without tool names the call stays a content block.
         let r = InklingReasoningParser::new().detect_and_parse_reasoning(TEXT_HEADED, &[]);
         assert_eq!(r.reasoning_text, "I will call it.");
-        assert!(r.normal_text.starts_with("get_weather<|content_invoke_tool_json|>"));
+        assert!(
+            r.normal_text
+                .starts_with("get_weather<|content_invoke_tool_json|>")
+        );
         let (calls, _) = th_tool_parse(&r.normal_text);
-        assert!(calls.is_empty(), "strict tool parse finds no call: {calls:?}");
+        assert!(
+            calls.is_empty(),
+            "strict tool parse finds no call: {calls:?}"
+        );
     }
 
     #[test]
     fn text_headed_batch_becomes_header_form_call() {
-        let r = th_parser(&["other_tool", "get_weather"]).detect_and_parse_reasoning(TEXT_HEADED, &[]);
+        let r =
+            th_parser(&["other_tool", "get_weather"]).detect_and_parse_reasoning(TEXT_HEADED, &[]);
         assert_eq!(r.reasoning_text, "I will call it.");
         assert_eq!(r.normal_text, HEADER_FORM);
         let (calls, rest) = th_tool_parse(&r.normal_text);
@@ -985,7 +993,8 @@ mod tests {
 
     #[test]
     fn text_headed_ordinary_content_passes() {
-        let text = "<|message_model|><|content_text|>get_weather is the tool I would use.<|end_message|>";
+        let text =
+            "<|message_model|><|content_text|>get_weather is the tool I would use.<|end_message|>";
         let r = th_parser(&["get_weather"]).detect_and_parse_reasoning(text, &[]);
         assert_eq!(r.normal_text, "get_weather is the tool I would use.");
         let r = th_parser(&["get_weather"])
@@ -997,7 +1006,8 @@ mod tests {
     fn text_headed_unresolved_hold_released_at_eof() {
         // Truncated right after the name: the held text is the model's own content.
         let mut p = th_parser(&["get_weather"]);
-        let r1 = p.parse_reasoning_streaming_incremental("<|message_model|><|content_text|>get_wea", &[]);
+        let r1 = p
+            .parse_reasoning_streaming_incremental("<|message_model|><|content_text|>get_wea", &[]);
         assert_eq!(r1.normal_text, "");
         let f = p.finish_reasoning_stream();
         assert_eq!(f.normal_text, "get_wea");
@@ -1009,20 +1019,30 @@ mod tests {
         let mut p = th_parser(&["météo"]);
         let mut normal = String::new();
         for ch in text.chars() {
-            normal.push_str(&p.parse_reasoning_streaming_incremental(&ch.to_string(), &[]).normal_text);
+            normal.push_str(
+                &p.parse_reasoning_streaming_incremental(&ch.to_string(), &[])
+                    .normal_text,
+            );
         }
         normal.push_str(&p.finish_reasoning_stream().normal_text);
-        assert!(normal.starts_with("<|message_model|>météo<|content_invoke_tool_json|>"), "{normal}");
+        assert!(
+            normal.starts_with("<|message_model|>météo<|content_invoke_tool_json|>"),
+            "{normal}"
+        );
     }
-
 
     fn th_run_both(names: &[&str], text: &str) -> Vec<String> {
         // batch and char-by-char streaming must agree; returns the normal text of each
-        let b = th_parser(names).detect_and_parse_reasoning(text, &[]).normal_text;
+        let b = th_parser(names)
+            .detect_and_parse_reasoning(text, &[])
+            .normal_text;
         let mut p = th_parser(names);
         let mut s = String::new();
         for ch in text.chars() {
-            s.push_str(&p.parse_reasoning_streaming_incremental(&ch.to_string(), &[]).normal_text);
+            s.push_str(
+                &p.parse_reasoning_streaming_incremental(&ch.to_string(), &[])
+                    .normal_text,
+            );
         }
         s.push_str(&p.finish_reasoning_stream().normal_text);
         vec![b, s.trim().to_string()]
@@ -1037,8 +1057,14 @@ mod tests {
             // parser as-is; the property that matters is two calls, no leaked text.
             let (calls, rest) = th_tool_parse(&normal);
             assert_eq!(calls.len(), 2, "{normal}");
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&calls[0].1).unwrap(), serde_json::json!({"v": 1}));
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&calls[1].1).unwrap(), serde_json::json!({"v": 2}));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&calls[0].1).unwrap(),
+                serde_json::json!({"v": 1})
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&calls[1].1).unwrap(),
+                serde_json::json!({"v": 2})
+            );
             assert_eq!(rest.trim(), "");
         }
     }
@@ -1049,9 +1075,11 @@ mod tests {
         for normal in th_run_both(&["log_reading"], text) {
             let (calls, rest) = th_tool_parse(&normal);
             assert_eq!(calls.len(), 2, "{normal}");
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&calls[1].1).unwrap(), serde_json::json!({"v": 2}));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&calls[1].1).unwrap(),
+                serde_json::json!({"v": 2})
+            );
             assert_eq!(rest.trim(), "");
         }
     }
-
 }
