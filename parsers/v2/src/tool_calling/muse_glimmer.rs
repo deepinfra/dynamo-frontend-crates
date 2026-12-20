@@ -27,12 +27,13 @@
 //! Spark reuses this scanner so chunk handling and malformed-call recovery stay
 //! consistent; its commentary, string-typing and reasoning policies are opt-in.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use regex::Regex;
 
 use crate::tool_calling::arguments::{
-    ParsedObject, ParsedValue, parsed_json_literal, parsed_json_prefix_end,
+    ParsedObject, ParsedValue, coerce_integral_number, parsed_json_literal, parsed_json_prefix_end,
 };
 use crate::tool_calling::scan::{
     InvokeEmitter, JsonAnswer, JsonAnswerScan, ProseControl, ProseControlState, ProseGrammarSpan,
@@ -967,6 +968,13 @@ impl InvokeEmitter for MuseInvokeEmitter {
             let declared_string = schema.is_some_and(|s| s["type"] == "string");
             let literal_text =
                 declared_string && schema.is_some_and(|s| s["contentMediaType"] == "text/plain");
+            if !self.schema_string_types && !literal_text {
+                let root = tool_parameters(&self.tools, &name);
+                let allowed = schema.and_then(|s| schema_types(s, root.unwrap_or(s)));
+                arguments.insert(key.to_string(), convert_value(raw, allowed.as_ref()));
+                source_names.push(key.to_string());
+                continue;
+            }
             let decoded = decode_value(raw);
             let nullable_null = matches!(decoded, ParsedValue::Json(serde_json::Value::Null))
                 && schema.is_some_and(|s| s["nullable"] == true);
@@ -1005,6 +1013,155 @@ fn decode_value(raw: &str) -> ParsedValue {
         .unwrap_or_else(|| ParsedValue::from(serde_json::Value::String(raw.to_string())))
 }
 
+/// The parameters schema of a registered tool (`$ref` root).
+fn tool_parameters<'a>(tools: &'a [ToolDefinition], name: &str) -> Option<&'a serde_json::Value> {
+    tools
+        .iter()
+        .find(|tool| tool.name == name)
+        .and_then(|tool| tool.parameters.as_ref())
+}
+
+type TypeSet = BTreeSet<String>;
+
+/// vLLM's `convert_value`: keep the raw text when the schema admits a string,
+/// unless it decodes to another admitted type (`null` for `Optional[str]`).
+/// A quoted JSON string still decodes, as the HF `value_parser: json` does.
+fn convert_value(raw: &str, allowed: Option<&TypeSet>) -> ParsedValue {
+    let as_text = || ParsedValue::from(serde_json::Value::String(raw.to_owned()));
+    if allowed.is_some_and(|a| a.len() == 1 && a.contains("string")) {
+        return match parsed_json_literal(raw) {
+            Some(quoted @ ParsedValue::Json(serde_json::Value::String(_))) => quoted,
+            _ => as_text(),
+        };
+    }
+    let decoded = decode_value(raw);
+    let Some(allowed) = allowed.filter(|a| a.contains("string")) else {
+        return decoded;
+    };
+    let kind = parsed_type(&decoded);
+    if kind == "string" || allowed.contains(kind) {
+        decoded
+    } else {
+        as_text()
+    }
+}
+
+fn json_type(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+fn parsed_type(value: &ParsedValue) -> &'static str {
+    match value {
+        ParsedValue::Json(v) => json_type(v),
+        // a whole value counts as an integer even in float notation (`-4.2E+1`)
+        ParsedValue::RawNumber(raw) if coerce_integral_number(raw.get().trim()).is_some() => {
+            "integer"
+        }
+        ParsedValue::RawNumber(_) => "number",
+        ParsedValue::RawJson(raw) => serde_json::from_str::<serde_json::Value>(raw.get())
+            .map(|v| json_type(&v))
+            .unwrap_or("string"),
+        ParsedValue::Array(_) => "array",
+        ParsedValue::Object(_) => "object",
+    }
+}
+
+/// vLLM's `_schema_types`: the JSON types a parameter schema admits, or None
+/// for any. Covers type, const, enum, local $ref, anyOf/oneOf and allOf.
+fn schema_types(schema: &serde_json::Value, root: &serde_json::Value) -> Option<TypeSet> {
+    let mut refs = HashMap::new();
+    schema_types_in(schema, root, &mut refs, 0)
+}
+
+fn schema_types_in(
+    schema: &serde_json::Value,
+    root: &serde_json::Value,
+    refs: &mut HashMap<String, Option<TypeSet>>,
+    depth: usize,
+) -> Option<TypeSet> {
+    let schema = schema.as_object()?;
+    if depth > 32 {
+        return None;
+    }
+    let mut constraints: Vec<Option<TypeSet>> = Vec::new();
+    match schema.get("type") {
+        Some(serde_json::Value::String(t)) => constraints.push(Some([t.clone()].into())),
+        Some(serde_json::Value::Array(ts)) => constraints.push(Some(
+            ts.iter()
+                .filter_map(|t| t.as_str().map(str::to_owned))
+                .collect(),
+        )),
+        _ => {}
+    }
+    if let Some(c) = schema.get("const") {
+        constraints.push(Some([json_type(c).to_owned()].into()));
+    }
+    if let Some(serde_json::Value::Array(values)) = schema.get("enum") {
+        constraints.push(Some(
+            values.iter().map(|v| json_type(v).to_owned()).collect(),
+        ));
+    }
+    if let Some(serde_json::Value::String(r)) = schema.get("$ref") {
+        if !refs.contains_key(r) {
+            refs.insert(r.clone(), None); // a ref still being resolved is unconstrained
+            let target = r.strip_prefix("#/").and_then(|path| {
+                path.split('/').try_fold(root, |node, part| {
+                    node.get(part.replace("~1", "/").replace("~0", "~"))
+                })
+            });
+            let types = target.and_then(|t| schema_types_in(t, root, refs, depth + 1));
+            refs.insert(r.clone(), types);
+        }
+        constraints.push(refs[r].clone());
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(serde_json::Value::Array(branches)) = schema.get(key)
+            && !branches.is_empty()
+        {
+            let mut union = TypeSet::new();
+            let mut bounded = true;
+            for branch in branches {
+                match schema_types_in(branch, root, refs, depth + 1) {
+                    Some(types) => union.extend(types),
+                    None => {
+                        bounded = false; // an unconstrained branch admits anything
+                        break;
+                    }
+                }
+            }
+            if bounded {
+                constraints.push(Some(union));
+            }
+        }
+    }
+    if let Some(serde_json::Value::Array(all)) = schema.get("allOf") {
+        constraints.extend(
+            all.iter()
+                .map(|s| schema_types_in(s, root, refs, depth + 1)),
+        );
+    }
+    let mut known = constraints.into_iter().flatten().map(|mut t| {
+        if t.contains("number") {
+            t.insert("integer".to_owned()); // an integer is also a number
+        }
+        t
+    });
+    let first = known.next()?;
+    let mut types = known.fold(first, |acc, t| acc.intersection(&t).cloned().collect());
+    if schema.get("nullable") == Some(&serde_json::Value::Bool(true)) {
+        types.insert("null".to_owned());
+    }
+    Some(types)
+}
+
 /// Collapse the chat template's doubled namespace (`get_weather.get_weather` ->
 /// `get_weather`) when the collapsed name is a registered tool. Both engines do
 /// this. Leaf-only matching (SGLang's extra step) is deliberately NOT done: an
@@ -1015,9 +1172,14 @@ fn normalize_name(emitted: &str, tools: &[ToolDefinition]) -> String {
     if registered.is_empty() || registered.contains(&emitted) {
         return emitted.to_string();
     }
+    // `head.<anything>` collapses to a registered bare `head` unless another
+    // registered name lives under `head.` (then it may mean a missing sibling).
     if let Some((head, tail)) = emitted.split_once('.')
-        && head == tail
         && registered.contains(&head)
+        && (head == tail
+            || !registered
+                .iter()
+                .any(|name| name.strip_prefix(head).is_some_and(|r| r.starts_with('.'))))
     {
         return head.to_string();
     }
@@ -1985,6 +2147,86 @@ mod tests {
                 "jsonish": "{not json}",
             })
         );
+    }
+
+    fn schema_tool(name: &str, parameters: serde_json::Value) -> Tool {
+        Tool {
+            name: name.to_string(),
+            description: None,
+            parameters,
+            strict: None,
+        }
+    }
+
+    #[test]
+    fn declared_string_parameters_keep_their_text() {
+        // vLLM's convert_value: a string-typed parameter stays a string even when
+        // it reads as a number or boolean; other admitted types still decode.
+        let tool = schema_tool(
+            "lookup",
+            serde_json::json!({
+                "type": "object",
+                "$defs": {"Id": {"type": "string"}},
+                "properties": {
+                    "order_id": {"type": "string"},
+                    "ref_id": {"$ref": "#/$defs/Id"},
+                    "maybe": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "either": {"type": ["string", "integer"]},
+                    "quoted": {"type": "string"},
+                    "count": {"type": "integer"},
+                    "free": {},
+                },
+            }),
+        );
+        let out = parse_with(
+            &[tool],
+            concat!(
+                " to=lookup<|message|><atem:invoke name=\"lookup\">",
+                "<atem:parameter name=\"order_id\">48213</atem:parameter>",
+                "<atem:parameter name=\"ref_id\">true</atem:parameter>",
+                "<atem:parameter name=\"maybe\">null</atem:parameter>",
+                "<atem:parameter name=\"either\">7</atem:parameter>",
+                "<atem:parameter name=\"quoted\">\"abc\"</atem:parameter>",
+                "<atem:parameter name=\"count\">3</atem:parameter>",
+                "<atem:parameter name=\"free\">2.5</atem:parameter>",
+                "</atem:invoke><|eom|>"
+            ),
+        );
+        assert_eq!(
+            args(&out, 0),
+            serde_json::json!({
+                "order_id": "48213",
+                "ref_id": "true",
+                "maybe": null,
+                "either": 7,
+                "quoted": "abc",
+                "count": 3,
+                "free": 2.5,
+            })
+        );
+    }
+
+    #[test]
+    fn a_suffixed_name_maps_to_its_bare_tool() {
+        // vLLM's _normalize_name: `head.<anything>` collapses to a registered bare
+        // `head` unless another registered name lives under `head.`.
+        let schema =
+            serde_json::json!({"type": "object", "properties": {"city": {"type": "string"}}});
+        let out = parse_with(
+            &[schema_tool("get_weather", schema.clone())],
+            " to=get_weather.fetch<|message|><atem:invoke name=\"get_weather.fetch\"><atem:parameter name=\"city\">10001</atem:parameter></atem:invoke><|eom|>",
+        );
+        assert_eq!(name(&out, 0), "get_weather");
+        assert_eq!(args(&out, 0), serde_json::json!({"city": "10001"}));
+
+        let out = parse_with(
+            &[
+                schema_tool("get_weather", schema.clone()),
+                schema_tool("get_weather.temperature", schema),
+            ],
+            " to=get_weather.fetch<|message|><atem:invoke name=\"get_weather.fetch\"></atem:invoke><|eom|>",
+        );
+        assert_eq!(name(&out, 0), "get_weather.fetch");
     }
 
     #[test]
