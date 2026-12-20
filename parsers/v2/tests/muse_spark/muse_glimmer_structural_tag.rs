@@ -243,3 +243,30 @@ fn auto_constrains_only_after_a_recipient_header() {
         ],
     );
 }
+
+/// Measurement aid, not a check: writes the `auto` grammar for the OpenAI tools
+/// in MUSE_GLIMMER_TOOLS_FILE to MUSE_GLIMMER_DUMP (compile-time benchmarks).
+#[test]
+#[ignore]
+fn dump_auto_grammar_for_tools_file() {
+    let (Some(input), Some(output)) = (
+        std::env::var_os("MUSE_GLIMMER_TOOLS_FILE"),
+        std::env::var_os("MUSE_GLIMMER_DUMP"),
+    ) else {
+        return;
+    };
+    let openai: Vec<Value> = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+    let tools: Vec<Tool> = openai
+        .iter()
+        .map(|t| {
+            let f = &t["function"];
+            tool(
+                f["name"].as_str().unwrap(),
+                f.get("parameters").cloned().unwrap_or(json!({})),
+                f.get("strict").and_then(Value::as_bool),
+            )
+        })
+        .collect();
+    let grammar = build(StructuralTagToolChoice::Auto, &tools);
+    std::fs::write(output, serde_json::to_vec(&grammar).unwrap()).unwrap();
+}
