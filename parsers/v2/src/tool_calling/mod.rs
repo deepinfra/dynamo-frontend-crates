@@ -36,6 +36,6 @@ pub(crate) mod v1core;
 pub use v1core::{CalledFunctionStream, ToolCallResponseChunk, ToolCallType};
 
 pub use registry::{
-    REGISTERED_FAMILIES, create_tool_parser_for_family, standalone_batch_tool_family,
-    structural_tag_builder_for_family,
+    REGISTERED_FAMILIES, create_tool_parser_for_family, muse_glimmer_structural_tag_builder,
+    standalone_batch_tool_family, structural_tag_builder_for_family,
 };

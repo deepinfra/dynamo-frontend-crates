@@ -123,6 +123,13 @@ pub fn structural_tag_builder_for_family(family: &str) -> Option<&'static Struct
         .structural_tag_builder
 }
 
+/// Muse Glimmer's own ATEM grammar (Spark's wire, Glimmer's argument typing,
+/// lenient schema enforcement, triggered `auto`). Not registered on the
+/// family: the frontend opts into it per tool choice.
+pub fn muse_glimmer_structural_tag_builder() -> &'static StructuralTagBuilder {
+    &crate::structural_tag::builders::MUSE_GLIMMER
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

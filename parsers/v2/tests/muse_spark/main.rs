@@ -1,1 +1,2 @@
+mod muse_glimmer_structural_tag;
 mod muse_spark_structural_tag;

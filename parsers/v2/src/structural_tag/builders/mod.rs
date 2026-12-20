@@ -20,7 +20,8 @@ pub(crate) use glm47::GLM47;
 pub(crate) use harmony::HARMONY;
 pub(crate) use kimi::{KIMI_K2, KIMI_K3};
 pub(crate) use minimax_m3::MINIMAX_M3;
-pub(crate) use muse_spark::MUSE_SPARK;
+pub(crate) use muse_spark::{MUSE_GLIMMER, MUSE_SPARK};
+pub use muse_spark::{MUSE_GLIMMER_DEGRADED_NODES, MUSE_GLIMMER_DEGRADED_REQUESTS};
 pub(crate) use qwen3_coder::QWEN3_CODER;
 
 use serde_json::Value;

@@ -27,7 +27,9 @@ pub mod ergo;
 mod policy;
 mod wire;
 
-pub use builders::StructuralTagBuilder;
+pub use builders::{
+    MUSE_GLIMMER_DEGRADED_NODES, MUSE_GLIMMER_DEGRADED_REQUESTS, StructuralTagBuilder,
+};
 pub use context::{
     PromptChannel, ReasoningBoundary, StructuralTagContext, StructuralTagOptions,
     StructuralTagSchemaMode, StructuralTagToolChoice,

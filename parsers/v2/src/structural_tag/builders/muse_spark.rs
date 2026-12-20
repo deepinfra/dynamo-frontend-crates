@@ -5,6 +5,9 @@
 //! XML parameters. XGrammar's other XML styles have different delimiters. Compose
 //! ordinary structural-tag nodes instead of depending on an engine-specific style.
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use anyhow::{Context, bail, ensure};
 use serde_json::{Map, Value};
 
@@ -14,11 +17,51 @@ use crate::structural_tag::policy::{
 };
 use crate::structural_tag::wire::{
     AnyTextFormat, ConstStringFormat, Format, GrammarFormat, JsonSchemaFormat, JsonSchemaStyle,
-    OrFormat, RegexFormat, RepeatFormat, SequenceFormat, TagFormat,
+    OrFormat, RegexFormat, RepeatFormat, SequenceFormat, TagFormat, TriggeredTagsFormat,
 };
+use dynamo_structural_tag::schema::canonicalize_local_refs;
 
-pub(crate) static MUSE_SPARK: StructuralTagBuilder = StructuralTagBuilder::new(&MuseSparkGrammar);
-struct MuseSparkGrammar;
+pub(crate) static MUSE_SPARK: StructuralTagBuilder =
+    StructuralTagBuilder::new(&MuseSparkGrammar { glimmer: false });
+
+/// Muse Glimmer speaks Spark's ATEM wire but its parser types arguments as
+/// vLLM's `convert_value` does (raw text that decodes to another admitted type
+/// becomes that type, else it stays a string). Its grammar therefore differs:
+/// - a parameter whose schema admits a string and other types (type lists,
+///   anyOf/oneOf, OpenAPI `nullable`, mixed enums) gets the raw unquoted string
+///   of each string branch beside the JSON value, instead of JSON only, which
+///   left the model's native unquoted string no legal spelling but another type;
+/// - every tool's declared schema is enforced (the frontend already treats an
+///   omitted `strict` as strict), and a schema node the ATEM envelope cannot
+///   express degrades to unconstrained text for that node, counted, instead of
+///   failing the request;
+/// - `auto` constrains only what follows a recipient header: reasoning,
+///   commentary and the final answer stay free, a call must name a declared
+///   tool and match its arguments.
+pub(crate) static MUSE_GLIMMER: StructuralTagBuilder =
+    StructuralTagBuilder::new(&MuseSparkGrammar { glimmer: true });
+
+struct MuseSparkGrammar {
+    glimmer: bool,
+}
+
+/// Schema nodes the Glimmer grammar left unenforced, summed over all requests.
+pub static MUSE_GLIMMER_DEGRADED_NODES: AtomicU64 = AtomicU64::new(0);
+/// Requests whose Glimmer grammar left at least one schema node unenforced.
+pub static MUSE_GLIMMER_DEGRADED_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+/// Per-build options: Glimmer leniency and its degraded-node count.
+struct Cx {
+    glimmer: bool,
+    degraded: Cell<usize>,
+}
+
+impl Cx {
+    fn degrade(&self, what: &str, error: &anyhow::Error) {
+        self.degraded.set(self.degraded.get() + 1);
+        tracing::debug!(node = what, %error, "Muse Glimmer grammar: schema node left unenforced");
+    }
+}
 
 const HEADER: &str = "<|start|>assistant";
 const PARAM_END: &str = "</atem:parameter>";
@@ -313,12 +356,91 @@ fn bounded_string(min: u64, max: Option<u64>, freeform: bool) -> Format {
     })
 }
 
-fn value_format(schema: &Value, root: &Value, any_order: bool) -> anyhow::Result<Format> {
-    // Native ATEM strings are unquoted. The Spark parser preserves their
-    // declared string type, including JSON-looking values such as 42 and true.
-    if schema.get("type").and_then(Value::as_str) == Some("string") {
-        return string_value(schema.as_object().unwrap());
+/// Keywords `string_value` renders; a string branch keeps only these.
+const STRING_KEYWORDS: &[&str] = &[
+    "enum",
+    "const",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "contentMediaType",
+];
+
+/// A raw string for Glimmer: the full constraint when the envelope can express
+/// it, else the length bounds alone, else any raw text (each fallback counted).
+fn lenient_string_value(schema: &Map<String, Value>, cx: &Cx) -> Format {
+    match string_value(schema) {
+        Ok(format) => format,
+        Err(error) => {
+            cx.degrade("string", &error);
+            let mut bounds = Map::new();
+            bounds.insert("type".into(), Value::from("string"));
+            for key in ["minLength", "maxLength", "contentMediaType"] {
+                if let Some(value) = schema.get(key) {
+                    bounds.insert(key.into(), value.clone());
+                }
+            }
+            string_value(&bounds).unwrap_or_else(|_| raw_text(&[PARAM_END, "<|"]))
+        }
     }
+}
+
+/// The string members of a parameter schema that also admits other types: a
+/// `type` list with "string", OpenAPI `nullable`, an untyped enum with string
+/// values, and string branches of anyOf/oneOf (recursively, through local refs).
+/// Each is returned as a plain `type: "string"` schema for `string_value`.
+fn string_branches(schema: &Value, root: &Value, depth: usize) -> Vec<Map<String, Value>> {
+    let Some(object) = schema.as_object() else {
+        return Vec::new();
+    };
+    if depth > 8 {
+        return Vec::new();
+    }
+    let own = || -> Option<Map<String, Value>> {
+        let mut branch = Map::new();
+        branch.insert("type".into(), Value::from("string"));
+        for key in STRING_KEYWORDS {
+            if let Some(value) = object.get(*key) {
+                branch.insert((*key).into(), value.clone());
+            }
+        }
+        if let Some(values) = object.get("enum").and_then(Value::as_array) {
+            let strings: Vec<Value> = values.iter().filter(|v| v.is_string()).cloned().collect();
+            if strings.is_empty() {
+                return None;
+            }
+            branch.insert("enum".into(), Value::Array(strings));
+        }
+        if object.get("const").is_some_and(|c| !c.is_string()) {
+            return None;
+        }
+        Some(branch)
+    };
+    let mut branches = Vec::new();
+    let admits_string = match object.get("type") {
+        Some(Value::String(t)) => t == "string",
+        Some(Value::Array(types)) => types.iter().any(|t| t == "string"),
+        None => object
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|values| values.iter().any(Value::is_string)),
+        _ => false,
+    };
+    if admits_string {
+        branches.extend(own());
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(members)) = object.get(key) {
+            for member in members {
+                let member = dereference(member, root).unwrap_or(member);
+                branches.extend(string_branches(member, root, depth + 1));
+            }
+        }
+    }
+    branches
+}
+
+fn json_value(schema: &Value, root: &Value, any_order: bool, cx: &Cx) -> Format {
     let mut scoped = schema.clone();
     if let Some(object) = scoped.as_object_mut() {
         for key in ["$defs", "definitions"] {
@@ -327,13 +449,59 @@ fn value_format(schema: &Value, root: &Value, any_order: bool) -> anyhow::Result
             }
         }
     }
-    Ok(Format::JsonSchema(JsonSchemaFormat {
+    Format::JsonSchema(JsonSchemaFormat {
         json_schema: scoped,
         style: JsonSchemaStyle::Json,
         any_order,
         max_whitespace_cnt: None,
-        excludes: Vec::new(),
-    }))
+        // Glimmer: a JSON string may not carry the parameter close or a channel
+        // token, which otherwise lets a quoted value swallow the envelope.
+        excludes: if cx.glimmer {
+            vec![PARAM_END.into(), "<|".into()]
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+fn value_format(schema: &Value, root: &Value, any_order: bool, cx: &Cx) -> anyhow::Result<Format> {
+    // Native ATEM strings are unquoted. The Spark parser preserves their
+    // declared string type, including JSON-looking values such as 42 and true.
+    if !cx.glimmer {
+        if schema.get("type").and_then(Value::as_str) == Some("string") {
+            return string_value(schema.as_object().unwrap());
+        }
+        return Ok(json_value(schema, root, any_order, cx));
+    }
+    let resolved = dereference(schema, root).unwrap_or(schema);
+    let nullable = resolved.get("nullable") == Some(&Value::Bool(true));
+    if resolved.get("type").and_then(Value::as_str) == Some("string") && !nullable {
+        let mut string = resolved.as_object().unwrap().clone();
+        // Annotations and keywords outside STRING_KEYWORDS: `string_value`
+        // rejects the unknown ones, `lenient_string_value` then drops them.
+        string.retain(|key, _| {
+            key == "type"
+                || STRING_KEYWORDS.contains(&key.as_str())
+                || !matches!(key.as_str(), "format" | "nullable")
+        });
+        return Ok(lenient_string_value(&string, cx));
+    }
+    let branches = string_branches(resolved, root, 0);
+    if branches.is_empty() {
+        return Ok(json_value(schema, root, any_order, cx));
+    }
+    // Raw text for each string branch (the parser keeps it a string unless it
+    // decodes to another admitted type), and the JSON value for the rest.
+    let mut formats: Vec<Format> = branches
+        .iter()
+        .map(|branch| lenient_string_value(branch, cx))
+        .collect();
+    if nullable && resolved.get("type").and_then(Value::as_str) == Some("string") {
+        formats.push(constant("null"));
+    } else {
+        formats.push(json_value(schema, root, any_order, cx));
+    }
+    Ok(alternatives(formats))
 }
 
 fn parameter(name: &str, content: Format) -> anyhow::Result<Format> {
@@ -353,7 +521,88 @@ fn parameter(name: &str, content: Format) -> anyhow::Result<Format> {
     ]))
 }
 
-fn arguments(schema: &Value, any_order: bool) -> anyhow::Result<Format> {
+/// Any named raw parameters: the envelope with nothing enforced inside it.
+fn any_arguments() -> Format {
+    arguments_any()
+}
+
+fn arguments(schema: &Value, any_order: bool, cx: &Cx) -> anyhow::Result<Format> {
+    if !cx.glimmer {
+        return arguments_strict(schema, any_order, cx);
+    }
+    // Glimmer: open objects and constraints the envelope cannot express are
+    // dropped rather than failing the request; an argument schema that cannot
+    // be rendered at all leaves the call's parameters unconstrained.
+    let mut relaxed = schema.clone();
+    if let Some(object) = relaxed.as_object_mut() {
+        const KEEP: &[&str] = &[
+            "type",
+            "properties",
+            "required",
+            "additionalProperties",
+            "$defs",
+            "definitions",
+            "$ref",
+            "title",
+            "description",
+            "default",
+            "examples",
+            "deprecated",
+        ];
+        let dropped: Vec<String> = object
+            .keys()
+            .filter(|key| !KEEP.contains(&key.as_str()) && !key.starts_with("$"))
+            .cloned()
+            .collect();
+        for key in dropped {
+            object.remove(&key);
+            cx.degrade(
+                "object",
+                &anyhow::anyhow!("argument keyword {key} not enforced"),
+            );
+        }
+        match object.get("additionalProperties") {
+            // OpenAI's convention: the declared properties are the arguments.
+            None | Some(Value::Bool(false)) => {
+                object.insert("additionalProperties".into(), Value::Bool(false));
+            }
+            Some(_) => {
+                cx.degrade("object", &anyhow::anyhow!("open argument object"));
+                return Ok(any_arguments());
+            }
+        }
+    }
+    match arguments_strict(&relaxed, any_order, cx) {
+        Ok(format) => Ok(format),
+        Err(error) => {
+            cx.degrade("arguments", &error);
+            Ok(any_arguments())
+        }
+    }
+}
+
+fn arguments_any() -> Format {
+    repeat(
+        sequence(vec![
+            whitespace(),
+            Format::Tag(TagFormat {
+                begin: "<atem:parameter name=\"".into(),
+                content: Box::new(sequence(vec![
+                    Format::Regex(RegexFormat {
+                        pattern: "[A-Za-z_][A-Za-z0-9_.-]*".into(),
+                    }),
+                    constant("\">"),
+                    raw_text(&[PARAM_END, "<|"]),
+                ])),
+                end: PARAM_END.into(),
+            }),
+        ]),
+        0,
+        -1,
+    )
+}
+
+fn arguments_strict(schema: &Value, any_order: bool, cx: &Cx) -> anyhow::Result<Format> {
     if schema == &Value::Bool(true) {
         return Ok(repeat(
             sequence(vec![
@@ -428,7 +677,7 @@ fn arguments(schema: &Value, any_order: bool) -> anyhow::Result<Format> {
     );
     let mut fields = Vec::new();
     for (name, schema) in properties.into_iter().flatten() {
-        let field = parameter(name, value_format(schema, root, any_order)?)?;
+        let field = parameter(name, value_format(schema, root, any_order, cx)?)?;
         fields.push((field, required.contains(&name.as_str())));
     }
     Ok(sequence(
@@ -444,6 +693,30 @@ impl MuseSparkGrammar {
         &self,
         policy: &ResolvedToolCallingPolicy<'_>,
         any_order: bool,
+    ) -> anyhow::Result<Vec<TagFormat>> {
+        let cx = Cx {
+            glimmer: self.glimmer,
+            degraded: Cell::new(0),
+        };
+        let tags = self.call_tags_in(policy, any_order, &cx)?;
+        let degraded = cx.degraded.get();
+        if degraded > 0 {
+            MUSE_GLIMMER_DEGRADED_NODES.fetch_add(degraded as u64, Ordering::Relaxed);
+            MUSE_GLIMMER_DEGRADED_REQUESTS.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(
+                degraded_nodes = degraded,
+                tools = policy.tools.len(),
+                "Muse Glimmer grammar: request has unenforced schema nodes"
+            );
+        }
+        Ok(tags)
+    }
+
+    fn call_tags_in(
+        &self,
+        policy: &ResolvedToolCallingPolicy<'_>,
+        any_order: bool,
+        cx: &Cx,
     ) -> anyhow::Result<Vec<TagFormat>> {
         let mut tags = Vec::new();
         for tool in &policy.tools {
@@ -470,10 +743,24 @@ impl MuseSparkGrammar {
                 || tool.parameters.as_object().is_some_and(Map::is_empty)
             {
                 serde_json::json!({"type":"object", "properties":{}, "additionalProperties":false})
+            } else if self.glimmer && tool.strict != Some(false) {
+                canonicalize_local_refs(tool.parameters.clone())
             } else {
                 resolve_tool_schema(tool, policy.schema_mode)
             };
-            let args = arguments(&schema, any_order)?;
+            let args = if self.glimmer {
+                // A tool whose envelope cannot be built at all (a parameter name
+                // the parser cannot round-trip) is called with free parameters.
+                match arguments(&schema, any_order, cx) {
+                    Ok(args) => args,
+                    Err(error) => {
+                        cx.degrade("tool", &error);
+                        any_arguments()
+                    }
+                }
+            } else {
+                arguments(&schema, any_order, cx)?
+            };
             for end in ["<|eom|>", ""] {
                 let mut content = vec![whitespace(), constant(&invoke)];
                 content.extend([
@@ -523,6 +810,37 @@ impl MuseSparkGrammar {
             ),
             finished,
         ]))
+    }
+
+    /// Glimmer `auto`: free text until a recipient header (` to=`). Reasoning,
+    /// commentary and the answer stay free, in any order and number; a tool
+    /// recipient must be a declared tool and its call must match its schema.
+    /// Parallel calls are consecutive call messages, as the template has them.
+    fn triggered_auto(
+        &self,
+        policy: &ResolvedToolCallingPolicy<'_>,
+        any_order: bool,
+    ) -> anyhow::Result<Format> {
+        let free = |recipient: &str| TagFormat {
+            begin: format!(" to={recipient}<|message|>"),
+            content: Box::new(raw_text(&["<|"])),
+            end: String::new(),
+        };
+        let mut tags = vec![free("self"), free("commentary"), free("user")];
+        // One tag per tool: the final-call variant (no `<|eom|>`), since the
+        // next message's header lies outside the tag.
+        tags.extend(
+            self.call_tags(policy, any_order)?
+                .into_iter()
+                .filter(|tag| !tag.end.ends_with("<|eom|>")),
+        );
+        Ok(Format::TriggeredTags(TriggeredTagsFormat {
+            triggers: vec![" to=".into()],
+            tags,
+            excludes: Vec::new(),
+            at_least_one: false,
+            stop_after_first: false,
+        }))
     }
 
     fn final_answer(&self, content: Format) -> Format {
@@ -602,6 +920,9 @@ impl ToolCallGrammar for MuseSparkGrammar {
         _exclude: bool,
         any_order: bool,
     ) -> anyhow::Result<Format> {
+        if self.glimmer && policy.mode == ToolCallingMode::Auto {
+            return self.triggered_auto(policy, any_order);
+        }
         let calls = self.calls(policy, any_order)?;
         let output = match policy.mode {
             ToolCallingMode::Auto => {
