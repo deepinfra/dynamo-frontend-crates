@@ -244,6 +244,62 @@ fn auto_constrains_only_after_a_recipient_header() {
     );
 }
 
+#[test]
+fn string_max_length_is_left_unenforced_and_every_text_node_is_distinct() {
+    // A `max_chars` budget fills each mask in ~34 ms near the bound (XGrammar
+    // 0.2.9), stalling the batch; and identical any_text nodes share one slow
+    // rule. Glimmer drops maxLength and numbers each text node.
+    let tools = [tool(
+        "create_branch",
+        json!({"type":"object","properties":{
+            "name":{"type":"string","maxLength":20},
+            "title":{"type":"string","minLength":2},
+            "note":{"type":"string"}
+        },"required":["name","title","note"]}),
+        None,
+    )];
+    let before = MUSE_GLIMMER_DEGRADED_NODES.load(Ordering::Relaxed);
+    let grammar = build(StructuralTagToolChoice::Required, &tools);
+    assert!(MUSE_GLIMMER_DEGRADED_NODES.load(Ordering::Relaxed) > before);
+    let text = grammar.to_string();
+    assert!(!text.contains("max_chars"), "{text}");
+    let mut excludes: Vec<String> = Vec::new();
+    fn collect(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("any_text") {
+                    out.push(map["excludes"].to_string());
+                }
+                map.values().for_each(|v| collect(v, out));
+            }
+            Value::Array(items) => items.iter().for_each(|v| collect(v, out)),
+            _ => {}
+        }
+    }
+    collect(&grammar, &mut excludes);
+    let unique: std::collections::HashSet<_> = excludes.iter().collect();
+    assert_eq!(unique.len(), excludes.len(), "{excludes:?}");
+    let long = "fix-login-redirect-loop-on-safari-mobile";
+    capture(
+        "max_length_unenforced",
+        &grammar,
+        vec![forced_call(
+            "create_branch",
+            &[("name", long), ("title", "ok"), ("note", "a </div> b")],
+        )],
+        vec![
+            forced_call(
+                "create_branch",
+                &[("name", "x"), ("title", "o"), ("note", "n")],
+            ),
+            forced_call(
+                "create_branch",
+                &[("name", "x<|y"), ("title", "ok"), ("note", "n")],
+            ),
+        ],
+    );
+}
+
 /// Measurement aid, not a check: writes the `auto` grammar for the OpenAI tools
 /// in MUSE_GLIMMER_TOOLS_FILE to MUSE_GLIMMER_DUMP (compile-time benchmarks).
 #[test]

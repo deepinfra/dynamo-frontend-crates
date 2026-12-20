@@ -369,6 +369,24 @@ const STRING_KEYWORDS: &[&str] = &[
 /// A raw string for Glimmer: the full constraint when the envelope can express
 /// it, else the length bounds alone, else any raw text (each fallback counted).
 fn lenient_string_value(schema: &Map<String, Value>, cx: &Cx) -> Format {
+    // XGrammar's `max_chars` budget fills every mask by checking the whole
+    // vocabulary once fewer than ~16 characters remain: ~34 ms per fill at
+    // 198/200 and 998/1000 (0.02-1 ms before), on the scheduler thread, once
+    // per draft. A model writing up to the limit stalls the whole batch, so
+    // Glimmer leaves maxLength unenforced (the bound is advisory in prompts).
+    let unbounded;
+    let schema = if schema.contains_key("maxLength") {
+        cx.degrade(
+            "string",
+            &anyhow::anyhow!("maxLength left unenforced: bounded fills stall near the bound"),
+        );
+        let mut copy = schema.clone();
+        copy.remove("maxLength");
+        unbounded = copy;
+        &unbounded
+    } else {
+        schema
+    };
     match string_value(schema) {
         Ok(format) => format,
         Err(error) => {
