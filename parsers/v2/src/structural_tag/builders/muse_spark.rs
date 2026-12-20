@@ -897,7 +897,42 @@ impl MuseSparkGrammar {
     }
 }
 
+/// XGrammar 0.2.9 merges structurally identical `any_text` nodes into one rule;
+/// the shared rule's mask then depends on which parent follows, so every fill
+/// inside it walks the vocabulary: a text parameter followed by another text
+/// parameter cost 0.063 ms per mask fill vs 0.005 ms alone (Glimmer tokenizer).
+/// Each such node gets its own extra exclude `<|<n>`, which `<|` already
+/// excludes, so the accepted language is unchanged and the rules stay distinct.
+fn distinguish_any_text(value: &mut Value, next: &mut usize) {
+    match value {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("any_text")
+                && let Some(Value::Array(excludes)) = map.get_mut("excludes")
+                && excludes.iter().any(|e| e.as_str() == Some("<|"))
+            {
+                excludes.push(Value::from(format!("<|{next}")));
+                *next += 1;
+            }
+            for child in map.values_mut() {
+                distinguish_any_text(child, next);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                distinguish_any_text(item, next);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl ToolCallGrammar for MuseSparkGrammar {
+    fn finalize_json(&self, value: &mut Value) {
+        if self.glimmer {
+            distinguish_any_text(value, &mut 0);
+        }
+    }
+
     fn validate_options(
         &self,
         options: &crate::structural_tag::StructuralTagOptions,

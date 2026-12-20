@@ -162,11 +162,16 @@ impl StructuralTagBuilder {
         } else {
             format
         };
-        serialize(StructuralTag { format }).map(Some)
+        let mut value = serialize(StructuralTag { format })?;
+        grammar.finalize_json(&mut value);
+        Ok(Some(value))
     }
 }
 
 pub(super) trait ToolCallGrammar: Send + Sync {
+    /// Last rewrite of the serialized structural tag (engine-specific workarounds).
+    fn finalize_json(&self, _value: &mut Value) {}
+
     /// Native formats may reject options that only work with JSON-style calls.
     fn validate_options(&self, _options: &StructuralTagOptions) -> anyhow::Result<()> {
         Ok(())
