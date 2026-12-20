@@ -971,7 +971,12 @@ impl InvokeEmitter for MuseInvokeEmitter {
             if !self.schema_string_types && !literal_text {
                 let root = tool_parameters(&self.tools, &name);
                 let allowed = schema.and_then(|s| schema_types(s, root.unwrap_or(s)));
-                arguments.insert(key.to_string(), convert_value(raw, allowed.as_ref()));
+                let mut value = convert_value(raw, allowed.as_ref());
+                if let Some(max) = schema.and_then(|s| truncatable_max_length(s, root.unwrap_or(s)))
+                {
+                    truncate_string(&mut value, max);
+                }
+                arguments.insert(key.to_string(), value);
                 source_names.push(key.to_string());
                 continue;
             }
@@ -1001,6 +1006,42 @@ impl InvokeEmitter for MuseInvokeEmitter {
             arguments,
             complete: true,
         }))
+    }
+}
+
+/// String values cut to their declared `maxLength`.
+pub static MUSE_GLIMMER_MAX_LENGTH_TRUNCATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The `maxLength` this parser enforces by truncation: the grammar does not
+/// bound Glimmer strings (XGrammar's `max_chars` fills stall near the bound),
+/// and raw ATEM strings can be cut anywhere. Not with `pattern` or `format`,
+/// whose validity a cut could break. Follows one local `$ref`.
+fn truncatable_max_length(schema: &serde_json::Value, root: &serde_json::Value) -> Option<usize> {
+    let schema = match schema.get("$ref").and_then(serde_json::Value::as_str) {
+        Some(reference) => reference
+            .strip_prefix('#')
+            .and_then(|pointer| root.pointer(pointer))
+            .unwrap_or(schema),
+        None => schema,
+    };
+    if schema.get("pattern").is_some() || schema.get("format").is_some() {
+        return None;
+    }
+    schema
+        .get("maxLength")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|max| usize::try_from(max).ok())
+}
+
+/// Cut a string value to `max` codepoints (JSON Schema counts codepoints).
+fn truncate_string(value: &mut ParsedValue, max: usize) {
+    if let ParsedValue::Json(serde_json::Value::String(text)) = value
+        && let Some((cut, _)) = text.char_indices().nth(max)
+    {
+        text.truncate(cut);
+        MUSE_GLIMMER_MAX_LENGTH_TRUNCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::debug!(max, "Muse Glimmer: string argument truncated to maxLength");
     }
 }
 
@@ -2203,6 +2244,57 @@ mod tests {
                 "count": 3,
                 "free": 2.5,
             })
+        );
+    }
+
+    #[test]
+    fn string_arguments_are_truncated_to_max_length() {
+        // The grammar leaves maxLength unbounded (XGrammar's max_chars stalls
+        // near the bound); the parser cuts at a codepoint boundary instead,
+        // except under pattern/format, which a cut could break.
+        let tool = schema_tool(
+            "create_branch",
+            serde_json::json!({
+                "type": "object",
+                "$defs": {"Short": {"type": "string", "maxLength": 3}},
+                "properties": {
+                    "name": {"type": "string", "maxLength": 5},
+                    "emoji": {"type": "string", "maxLength": 2},
+                    "short": {"$ref": "#/$defs/Short"},
+                    "fits": {"type": "string", "maxLength": 10},
+                    "zip": {"type": "string", "maxLength": 3, "pattern": "^[0-9]+$"},
+                    "count": {"type": "integer", "maxLength": 1},
+                },
+            }),
+        );
+        let before = MUSE_GLIMMER_MAX_LENGTH_TRUNCATIONS.load(std::sync::atomic::Ordering::Relaxed);
+        let out = parse_with(
+            &[tool],
+            concat!(
+                " to=create_branch<|message|><atem:invoke name=\"create_branch\">",
+                "<atem:parameter name=\"name\">fix-login-loop</atem:parameter>",
+                "<atem:parameter name=\"emoji\">\u{e9}\u{1F600}xyz</atem:parameter>",
+                "<atem:parameter name=\"short\">abcdef</atem:parameter>",
+                "<atem:parameter name=\"fits\">ok</atem:parameter>",
+                "<atem:parameter name=\"zip\">12345</atem:parameter>",
+                "<atem:parameter name=\"count\">12345</atem:parameter>",
+                "</atem:invoke><|eom|>"
+            ),
+        );
+        assert_eq!(
+            args(&out, 0),
+            serde_json::json!({
+                "name": "fix-l",
+                "emoji": "\u{e9}\u{1F600}",
+                "short": "abc",
+                "fits": "ok",
+                "zip": "12345",
+                "count": 12345,
+            })
+        );
+        assert!(
+            MUSE_GLIMMER_MAX_LENGTH_TRUNCATIONS.load(std::sync::atomic::Ordering::Relaxed)
+                >= before + 3
         );
     }
 

@@ -373,7 +373,7 @@ fn lenient_string_value(schema: &Map<String, Value>, cx: &Cx) -> Format {
     // vocabulary once fewer than ~16 characters remain: ~34 ms per fill at
     // 198/200 and 998/1000 (0.02-1 ms before), on the scheduler thread, once
     // per draft. A model writing up to the limit stalls the whole batch, so
-    // Glimmer leaves maxLength unenforced (the bound is advisory in prompts).
+    // Glimmer drops the budget and the parser truncates the value to maxLength (muse_glimmer.rs).
     let unbounded;
     let schema = if schema.contains_key("maxLength") {
         cx.degrade(
