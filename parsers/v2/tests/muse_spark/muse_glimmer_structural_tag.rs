@@ -225,13 +225,15 @@ fn auto_constrains_only_after_a_recipient_header() {
             format!("{THINK}{paris}"),
             format!("{THINK}{paris}{next}{tokyo}"),
             format!("{THINK} to=commentary<|message|>Checking.{next}{paris}{next} to=commentary<|message|>Now Tokyo.{next}{tokyo}"),
+            // a literal ` to=` in reasoning or in the answer stays free text
+            format!("{THINK} to=self<|message|>call send(msg, to=user) later{next} to=user<|message|>def f(a, to=None): pass"),
             // two reasoning messages
             format!("{THINK}{THINK}{paris}"),
             format!("{THINK}{}", call("book_room", &[("room", "Orca"), ("minutes", "45")])),
             format!("{THINK}{user_tool}"),
         ],
         vec![
-            // undeclared tool (e.g. one from an earlier turn), namespaced spelling
+            // a recipient the request does not declare, a namespaced spelling
             format!("{THINK}{}", call("web_search", &[("q", "x")])),
             format!("{THINK}{}", call("functions.get_weather", &[("city", "Paris")])),
             // undeclared parameter, missing required, multipleOf

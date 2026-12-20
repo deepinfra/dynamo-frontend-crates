@@ -688,6 +688,17 @@ fn arguments_strict(schema: &Value, any_order: bool, cx: &Cx) -> anyhow::Result<
     ))
 }
 
+/// The header recipient of a tool. Reserved recipients denote message phases,
+/// even when a tool has the same name; the native generic tool channel avoids
+/// that clash.
+fn recipient(name: &str) -> &str {
+    if matches!(name, "self" | "user" | "commentary" | "developer") {
+        "tool"
+    } else {
+        name
+    }
+}
+
 impl MuseSparkGrammar {
     fn call_tags(
         &self,
@@ -728,16 +739,7 @@ impl MuseSparkGrammar {
                 "invalid ATEM tool recipient"
             );
             attr(&tool.name)?;
-            // Reserved recipients denote message phases, even when a tool has
-            // the same name. The native generic tool channel avoids that clash.
-            let recipient = if matches!(
-                tool.name.as_str(),
-                "self" | "user" | "commentary" | "developer"
-            ) {
-                "tool"
-            } else {
-                &tool.name
-            };
+            let recipient = recipient(&tool.name);
             let invoke = format!("<atem:invoke name=\"{}\">", attr(&tool.name)?);
             let schema = if tool.parameters.is_null()
                 || tool.parameters.as_object().is_some_and(Map::is_empty)
@@ -812,35 +814,54 @@ impl MuseSparkGrammar {
         ]))
     }
 
-    /// Glimmer `auto`: free text until a recipient header (` to=`). Reasoning,
-    /// commentary and the answer stay free, in any order and number; a tool
-    /// recipient must be a declared tool and its call must match its schema.
-    /// Parallel calls are consecutive call messages, as the template has them.
+    /// Glimmer `auto`: reasoning, commentary and the answer are free text, in
+    /// any order and number; a tool recipient must be a declared tool and its
+    /// call must match its schema. Parallel calls stay consecutive messages.
+    ///
+    /// Free text runs in the triggered-tags text region, not inside a tag: an
+    /// XGrammar mask there costs ~0.003 ms against ~0.26 ms inside an
+    /// `any_text` tag (Glimmer tokenizer, XGrammar 0.2.9), and the engine fills
+    /// one mask per request per draft position each step. The trigger is the
+    /// whole header `<|start|>assistant to=`, so a literal ` to=` in text stays
+    /// free; the turn's first header, which follows the prompt's
+    /// `<|start|>assistant`, is chosen among the same recipients up front.
     fn triggered_auto(
         &self,
         policy: &ResolvedToolCallingPolicy<'_>,
         any_order: bool,
     ) -> anyhow::Result<Format> {
-        let free = |recipient: &str| TagFormat {
-            begin: format!(" to={recipient}<|message|>"),
-            content: Box::new(raw_text(&["<|"])),
-            end: String::new(),
-        };
-        let mut tags = vec![free("self"), free("commentary"), free("user")];
-        // One tag per tool: the final-call variant (no `<|eom|>`), since the
-        // next message's header lies outside the tag.
-        tags.extend(
-            self.call_tags(policy, any_order)?
+        // One tag per tool: the final-call variant (no `<|eom|>`); the next
+        // message's header is outside the tag.
+        let calls: Vec<TagFormat> = self
+            .call_tags(policy, any_order)?
+            .into_iter()
+            .filter(|tag| !tag.end.ends_with("<|eom|>"))
+            .collect();
+        let headers = |prefix: &str| -> Vec<TagFormat> {
+            let mut tags: Vec<TagFormat> = ["self", "commentary", "user"]
                 .into_iter()
-                .filter(|tag| !tag.end.ends_with("<|eom|>")),
-        );
-        Ok(Format::TriggeredTags(TriggeredTagsFormat {
-            triggers: vec![" to=".into()],
-            tags,
-            excludes: Vec::new(),
-            at_least_one: false,
-            stop_after_first: false,
-        }))
+                .map(|recipient| TagFormat {
+                    begin: format!("{prefix} to={recipient}<|message|>"),
+                    content: Box::new(constant("")),
+                    end: String::new(),
+                })
+                .collect();
+            tags.extend(calls.iter().map(|tag| TagFormat {
+                begin: format!("{prefix}{}", tag.begin),
+                ..tag.clone()
+            }));
+            tags
+        };
+        Ok(sequence(vec![
+            alternatives(headers("").into_iter().map(Format::Tag).collect()),
+            Format::TriggeredTags(TriggeredTagsFormat {
+                triggers: vec![format!("{HEADER} to=")],
+                tags: headers(HEADER),
+                excludes: Vec::new(),
+                at_least_one: false,
+                stop_after_first: false,
+            }),
+        ]))
     }
 
     fn final_answer(&self, content: Format) -> Format {
