@@ -63,7 +63,6 @@ pub(crate) fn collect_allowed_types(
         literals,
         refs_allowed: !has_dynamic_ref_scope(root),
         has_type_constraints: false,
-        in_alternative: false,
     };
     let allowed_types =
         collect_type_constraints(&scope, schema, 0, remaining, &mut active_refs, &mut context)
@@ -101,7 +100,6 @@ pub(crate) fn type_hint(
         literals,
         refs_allowed: !has_dynamic_ref_scope(scope.root()),
         has_type_constraints: false,
-        in_alternative: false,
     };
     let types = collect_type_constraints(
         scope,
@@ -126,8 +124,6 @@ struct TypeConstraintContext<'a> {
     literals: LiteralTypes<'a>,
     refs_allowed: bool,
     has_type_constraints: bool,
-    // Inside an anyOf/oneOf alternative, where another branch can take the text.
-    in_alternative: bool,
 }
 
 // None is an absent type constraint, not an empty intersection.
@@ -193,14 +189,7 @@ fn collect_type_constraints(
         && let Some(values) = schema.get("enum").and_then(Value::as_array)
         && match context.literals {
             LiteralTypes::DeclaredFirst => true,
-            // Like a string const, an enum admits the string reading only when raw
-            // text is a member, so a typed string enum branch
-            // (`{"type": "string", "enum": ["forever"]}`) cannot shadow another
-            // union branch such as `{"type": "integer"}`.
-            LiteralTypes::StringHint(raw) => {
-                values.iter().any(|value| value.as_str() == Some(raw))
-                    || (context.in_alternative && !values.is_empty())
-            }
+            LiteralTypes::StringHint(raw) => values.iter().any(|value| value.as_str() == Some(raw)),
             LiteralTypes::ScalarHints => values.iter().all(|value| !value.is_string()),
             LiteralTypes::None => false,
         }
@@ -230,7 +219,6 @@ fn collect_type_constraints(
                 literals: context.literals,
                 refs_allowed,
                 has_type_constraints: false,
-                in_alternative: context.in_alternative,
             };
             collect_type_constraints(
                 scope,
@@ -256,7 +244,6 @@ fn collect_type_constraints(
                     literals: context.literals,
                     refs_allowed,
                     has_type_constraints: false,
-                    in_alternative: true,
                 };
                 match collect_type_constraints(
                     scope,
@@ -285,7 +272,6 @@ fn collect_type_constraints(
                 literals: context.literals,
                 refs_allowed,
                 has_type_constraints: false,
-                in_alternative: context.in_alternative,
             };
             if let Some(types) = collect_type_constraints(
                 scope,
@@ -337,7 +323,6 @@ fn collect_type_constraints(
                     literals: context.literals,
                     refs_allowed,
                     has_type_constraints: false,
-                    in_alternative: context.in_alternative,
                 };
                 collect_type_constraints(
                     scope,

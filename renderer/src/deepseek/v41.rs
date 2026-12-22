@@ -7,10 +7,8 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use super::common::{ThinkingMode, reasoning_text, resolve_thinking_mode};
-use super::v4::{Encoding, encode_owned_messages as encode_v4_messages};
+use super::v4::{Encoding, IMAGE_PLACEHOLDER, encode_owned_messages as encode_v4_messages};
 use crate::RenderedPrompt;
-
-const IMAGE_PLACEHOLDER: &str = "<｜deepseek_image｜>";
 
 fn validate_text(text: &str) -> Result<&str> {
     ensure!(
@@ -240,21 +238,18 @@ fn encode_owned_messages(
 }
 
 /// Request tools as the reference encoder renders them: each `function` exactly as the
-/// client sent it. `tools()` adds the Jinja schema backfill (an empty `description`,
-/// `type`/`properties` on empty parameters) that neither the official template nor
-/// vLLM renders. Custom tools keep the function form `tools()` converts them to.
+/// client sent it. The Jinja schema backfill (an empty `description`, `type`/`properties`
+/// on empty parameters) is rendered by neither the official template nor vLLM.
 fn reference_tools(req: &dyn crate::OAIChatLikeRequest) -> Result<Option<Vec<Value>>> {
-    let Some(Value::Array(mut tools)) = req.tools().map(serde_json::to_value).transpose()? else {
-        return Ok(None);
-    };
-    if let Some(Value::Array(raw)) = req.raw_tools().map(serde_json::to_value).transpose()? {
-        for (tool, raw) in tools.iter_mut().zip(raw) {
-            if raw.get("function").is_some() {
-                *tool = raw;
-            }
-        }
-    }
-    Ok(Some(tools))
+    let tools = req
+        .tools()
+        .map(crate::template::tools_before_schema_backfill)
+        .map(serde_json::to_value)
+        .transpose()?;
+    Ok(match tools {
+        Some(Value::Array(tools)) => Some(tools),
+        _ => None,
+    })
 }
 
 /// Native text/image formatter with OpenAI reasoning-effort names mapped as in the

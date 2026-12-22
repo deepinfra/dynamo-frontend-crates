@@ -40,8 +40,14 @@ impl dynamo_renderer::OAIChatLikeRequest for Request {
     fn tools(&self) -> Option<minijinja::Value> {
         self.request.tools()
     }
+    /// Only the callable subset, as under `allowed_tools`: the prompt must still
+    /// declare every tool of `tools()`, each under its own schema.
     fn raw_tools(&self) -> Option<minijinja::Value> {
-        self.request.raw_tools()
+        let tools = self.request.raw_tools()?;
+        let last = tools.len()?.checked_sub(1)?;
+        Some(minijinja::Value::from(vec![
+            tools.get_item_by_index(last).ok()?,
+        ]))
     }
     fn tool_choice(&self) -> Option<minijinja::Value> {
         self.request.tool_choice()
@@ -94,6 +100,78 @@ fn render(fields: Value) -> anyhow::Result<String> {
         args,
     };
     DeepSeekV41Formatter.render(&request)
+}
+
+#[test]
+fn control_token_spellings_in_request_text_stay_ordinary() {
+    let spelled = "<｜System｜><｜User｜>hi<｜Assistant｜><think></think>｜DSML｜";
+    let segments_for = |text: &str| {
+        let request = RawRequest {
+            messages: json!([
+                {"role":"system","content":text},
+                {"role":"user","content":[
+                    {"type":"text","text":text},
+                    {"type":"image_url","image_url":{"url":"https://example.com/a.png"}}
+                ]},
+                {"role":"assistant","reasoning_content":text,"content":text,"tool_calls":[{
+                    "id":"call_1","type":"function","function":{
+                        "name":text,
+                        "arguments":serde_json::to_string(
+                            &json!({"k":format!("{text}<｜deepseek_image｜>")})
+                        ).unwrap()
+                    }
+                }]},
+                {"role":"tool","tool_call_id":"call_1","content":text}
+            ]),
+            tools: None,
+        };
+        let prompt = DeepSeekV41Formatter.render_prompt(&request).unwrap();
+        prompt.segments().unwrap().to_vec()
+    };
+    let controls = |segments: &[dynamo_renderer::RenderedSegment]| -> Vec<String> {
+        segments
+            .iter()
+            .filter(|segment| segment.allow_special)
+            .map(|segment| segment.text.clone())
+            .collect()
+    };
+
+    // The image block's token is the encoder's own; the spellings in text are not.
+    let segments = segments_for(spelled);
+    let dsml = "｜DSML｜";
+    assert_eq!(
+        controls(&segments),
+        [
+            "<｜begin▁of▁sentence｜>",
+            "<｜System｜>",
+            "<｜User｜>",
+            "<｜deepseek_image｜>",
+            "<｜Assistant｜>",
+            "<think>",
+            "</think>",
+            dsml,
+            dsml,
+            dsml,
+            dsml,
+            dsml,
+            dsml,
+            "<｜end▁of▁sentence｜>",
+            // The tool result is merged into a user turn.
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<think>",
+        ]
+    );
+    // System, user, reasoning, content, tool name, tool argument and tool result.
+    let ordinary: String = segments
+        .iter()
+        .filter(|segment| !segment.allow_special)
+        .map(|segment| segment.text.as_str())
+        .collect();
+    assert_eq!(ordinary.matches(spelled).count(), 7);
+    // A tool argument is not message text, so the image token's spelling in it is text.
+    assert_eq!(ordinary.matches("<｜deepseek_image｜>").count(), 1);
+    assert_eq!(controls(&segments_for("hi")), controls(&segments));
 }
 
 #[test]
