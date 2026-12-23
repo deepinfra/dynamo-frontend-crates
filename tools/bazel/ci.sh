@@ -10,6 +10,7 @@
 #   tools/bazel/ci.sh scope  select CI tasks for main and pull-request mirror pushes
 #   tools/bazel/ci.sh prune-pr-cache <pr-number> [latest|all] maintain one entry for a PR
 #   tools/bazel/ci.sh prune-main-cache maintain three entries for the default branch
+#   tools/bazel/ci.sh prune-di-main-cache maintain one entry for the fork's di-main
 #   tools/bazel/ci.sh affected [base] print test targets affected by local changes
 #   tools/bazel/ci.sh test   run every Bazel test and summarize action reuse
 set -euo pipefail
@@ -46,8 +47,13 @@ pull_request_number() {
     fi
 }
 
+# DeepInfra: di-main is the fork's default branch, so every fork branch can restore what it saves.
+is_di_main_push() {
+    [[ "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/di-main ]]
+}
+
 is_cache_push() {
-    is_main_push || [[ -n "$(pull_request_number)" ]]
+    is_main_push || is_di_main_push || [[ -n "$(pull_request_number)" ]]
 }
 
 prune_unused_cache_entries() {
@@ -474,14 +480,21 @@ prune_main_cache() {
     prune_cache_entries refs/heads/main -main- 3
 }
 
+# DeepInfra: di-main saves under the same `-main-` keys, scoped to its own ref. One
+# entry, since the fork shares GitHub's 10 GB cache limit with its Cargo caches.
+prune_di_main_cache() {
+    prune_cache_entries refs/heads/di-main -main- 1
+}
+
 case "${1:-}" in
     install) install_bazelisk ;;
     plan) plan ;;
     previous-results) previous_results ;;
     prune-pr-cache) prune_pr_cache "${2:?PR number required}" "${3:-latest}" ;;
     prune-main-cache) prune_main_cache ;;
+    prune-di-main-cache) prune_di_main_cache ;;
     scope) scope ;;
     affected) affected "${2:-origin/main}" ;;
     test) run_tests ;;
-    *) echo "usage: $0 install|plan|previous-results|prune-pr-cache <pr-number> [latest|all]|prune-main-cache|scope|affected [base]|test" >&2; exit 2 ;;
+    *) echo "usage: $0 install|plan|previous-results|prune-pr-cache <pr-number> [latest|all]|prune-main-cache|prune-di-main-cache|scope|affected [base]|test" >&2; exit 2 ;;
 esac

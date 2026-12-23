@@ -895,6 +895,7 @@ def test_bazel_previous_results_require_actual_success(tmp_path, run_status, job
 
 @pytest.mark.parametrize(("ref", "pr_number", "expected_save"), [
     ("refs/heads/main", "", "true"),
+    ("refs/heads/di-main", "", "true"),
     ("refs/heads/pull-request/678", "678", "true"),
     ("refs/heads/feature", "", "false"),
 ])
@@ -996,7 +997,11 @@ def test_bazel_pr_cache_cleanup_rejects_invalid_scope_and_mode():
         assert result.returncode == 2
 
 
-def test_bazel_main_cache_cleanup_keeps_three_current_version_main_entries(tmp_path):
+@pytest.mark.parametrize(("command", "ref", "expected"), [
+    ("prune-main-cache", "refs/heads/main", ["102", "101"]),
+    ("prune-di-main-cache", "refs/heads/di-main", ["104", "103", "102", "101"]),
+])
+def test_bazel_main_cache_cleanup_keeps_three_current_version_main_entries(tmp_path, command, ref, expected):
     root = Path(__file__).resolve().parents[3]
     commands = tmp_path / "commands"
     commands.mkdir()
@@ -1033,15 +1038,15 @@ def test_bazel_main_cache_cleanup_keeps_three_current_version_main_entries(tmp_p
         "GITHUB_REPOSITORY": "ai-dynamo/frontend-crates",
         "CACHE_RESPONSE": json.dumps({"actions_caches": bazel_entries}),
     }
-    result = subprocess.run(["bash", str(root / "tools/bazel/ci.sh"), "prune-main-cache"], cwd=root,
+    result = subprocess.run(["bash", str(root / "tools/bazel/ci.sh"), command], cwd=root,
                             env=environment, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     args = args_path.read_bytes().decode().split("\0")
-    assert "repos/ai-dynamo/frontend-crates/actions/caches?ref=refs/heads/main&per_page=100" in args
+    assert f"repos/ai-dynamo/frontend-crates/actions/caches?ref={ref}&per_page=100" in args
     query = args[args.index("--jq") + 1]
     assert 'startswith("bazel-v3-")' in query
     assert 'contains("-main-")' in query
-    assert [line.rsplit("/", 1)[-1] for line in deleted.read_text().splitlines()] == ["102", "101"]
+    assert [line.rsplit("/", 1)[-1] for line in deleted.read_text().splitlines()] == expected
 
 
 def test_bazel_cache_workflow_restores_main_before_pr_and_keeps_cache_failures_nonfatal():
